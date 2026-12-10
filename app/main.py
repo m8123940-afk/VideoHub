@@ -23,6 +23,8 @@ from .db import (
     list_watch_later,
     remove_watch_later,
     set_cache,
+    list_search_interests,
+    record_search_interest,
 )
 from .security import current_user
 from .auth import router as auth_router
@@ -78,6 +80,47 @@ async def status(user_id: str = Depends(current_user)) -> dict[str, Any]:
     }
 
 
+def _personalize_search_order(items: list[dict[str, Any]], user_id: str, current_query: str) -> list[dict[str, Any]]:
+    """Keep YouTube relevance, but gently prioritize results matching past interests."""
+    from collections import Counter
+    import re as _re
+
+    stop_words = {
+        "the", "and", "for", "with", "this", "that", "from", "что", "как", "это", "для", "или",
+        "видео", "новый", "новая", "новое", "лучший", "лучшие", "официальный", "official",
+        "смотреть", "полная", "версия", "часть", "серия", "выпуск", "на", "по", "из", "про", "в", "и", "а",
+    }
+    interest_terms: Counter[str] = Counter()
+    for phrase in list_search_interests(user_id, limit=8):
+        if phrase.casefold() == current_query.casefold():
+            continue
+        interest_terms.update(word for word in _re.findall(r"[a-zа-яё0-9]{3,}", phrase.lower()) if word not in stop_words)
+    for watched in list_history(user_id, limit=20):
+        title = str(watched.get("title", "")).lower()
+        interest_terms.update(word for word in _re.findall(r"[a-zа-яё0-9]{3,}", title) if word not in stop_words)
+    if not interest_terms:
+        return items
+
+    def score(item: dict[str, Any]) -> int:
+        title = str(item.get("title", "")).lower()
+        channel = str(item.get("channelTitle", "")).lower()
+        description = str(item.get("description", "")).lower()
+        value = 0
+        for term, frequency in interest_terms.most_common(20):
+            weight = min(frequency, 3)
+            if term in title:
+                value += 3 * weight
+            elif term in channel:
+                value += 2 * weight
+            elif term in description:
+                value += weight
+        return value
+
+    indexed = list(enumerate(items))
+    indexed.sort(key=lambda pair: (-score(pair[1]), pair[0]))
+    return [item for _index, item in indexed]
+
+
 @app.get("/api/search")
 async def search_videos(
     q: str = Query(min_length=2, max_length=100),
@@ -91,6 +134,8 @@ async def search_videos(
     clean_query = " ".join(q.split()).strip()
     if len(clean_query) < 2:
         raise HTTPException(status_code=400, detail="Введи хотя бы 2 символа.")
+    if not page_token:
+        record_search_interest(user_id, clean_query)
     cache_key = f"{kind}::{clean_query.casefold()}::{page_token or 'first'}"
     cached = get_cache(cache_key)
     if cached is not None:
@@ -108,10 +153,8 @@ async def search_videos(
         "part": "snippet",
         "q": clean_query,
         "type": "video",
-        "maxResults": 10,
+        "maxResults": 24,
         "safeSearch": "strict",
-        "regionCode": "UZ",
-        "relevanceLanguage": "ru",
         "key": settings.youtube_api_key,
     }
     if kind == "shorts":
@@ -162,6 +205,7 @@ async def search_videos(
             "kind": kind,
         })
 
+    items = _personalize_search_order(items, user_id, clean_query)
     payload = {
         "items": items,
         "nextPageToken": data.get("nextPageToken"),
@@ -266,9 +310,6 @@ async def watch_later_delete(video_id: str, user_id: str = Depends(current_user)
 # so they are not counted against the app's search.list limit.
 
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
-import os
-# Country for the "Popular" chart. UZ has no chart on YouTube, so a supported neighbour is used.
-TRENDING_REGION = (os.getenv("TRENDING_REGION", "KZ").strip().upper() or "KZ")[:2]
 CATEGORY_RE = re.compile(r"^\d{1,3}$")
 
 
@@ -330,21 +371,15 @@ async def trending(
     cached = get_cache(cache_key)
     if cached is not None:
         return cached
+    # No regionCode: do not pin the homepage popular feed to one country.
     params: dict[str, Any] = {"part": "snippet,statistics,contentDetails", "chart": "mostPopular",
-                              "regionCode": TRENDING_REGION, "hl": "ru", "maxResults": 24}
+                              "hl": "ru", "maxResults": 24}
     if category:
         params["videoCategoryId"] = category
     if page_token:
         params["pageToken"] = page_token
     try:
-        try:
-            data = await _youtube_get("videos", params)
-        except HTTPException as exc:
-            # The "most popular" chart isn't published for every country (e.g. UZ → invalidRegionCode).
-            if exc.detail != "invalidRegionCode":
-                raise
-            params.pop("regionCode", None)
-            data = await _youtube_get("videos", params)
+        data = await _youtube_get("videos", params)
     except HTTPException as exc:
         if exc.status_code in {404, 502} and category:
             # The chart isn't available for every category in every region.
@@ -353,6 +388,92 @@ async def trending(
     payload = {"items": [_video_row(r) for r in data.get("items", [])],
                "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
     set_cache(cache_key, payload, settings.cache_ttl_seconds)
+    return payload
+
+
+@app.get("/api/recommendations")
+async def recommendations(
+    topic: str | None = Query(default=None, max_length=100),
+    page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
+    user_id: str = Depends(current_user),
+) -> dict[str, Any]:
+    """Personalized search-based feed using the user's own searches and watch history."""
+    from collections import Counter
+    import re as _re
+
+    chosen_topic = " ".join((topic or "").split()).strip()
+    if chosen_topic and not page_token:
+        record_search_interest(user_id, chosen_topic)
+    if not chosen_topic:
+        interests = list_search_interests(user_id, limit=1)
+        if interests:
+            chosen_topic = interests[0]
+        else:
+            # A first-time user has no query history yet. Learn from watched video titles.
+            stop_words = {
+                "the", "and", "for", "with", "this", "that", "from", "что", "как", "это", "для", "или",
+                "видео", "новый", "новая", "новое", "лучший", "лучшие", "официальный", "official",
+                "смотреть", "полная", "версия", "часть", "серия", "выпуск", "на", "по", "из", "про", "в", "и", "а",
+            }
+            words: Counter[str] = Counter()
+            for watched in list_history(user_id, limit=30):
+                title = str(watched.get("title", "")).lower()
+                for word in _re.findall(r"[a-zа-яё0-9]{3,}", title):
+                    if word not in stop_words:
+                        words[word] += 1
+            chosen_topic = " ".join(word for word, _ in words.most_common(3))
+
+    if len(chosen_topic) < 2:
+        fallback = await trending(category=None, page_token=None, user_id=user_id)
+        fallback["personalized"] = False
+        fallback["interest"] = None
+        return fallback
+
+    chosen_topic = chosen_topic[:100]
+    cache_key = f"recommendations::{chosen_topic.casefold()}::{page_token or 'first'}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        cached["cached"] = True
+        return cached
+
+    try:
+        remaining = reserve_search(user_id, chosen_topic, settings.daily_search_limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+
+    params: dict[str, Any] = {
+        "part": "snippet", "q": chosen_topic, "type": "video", "maxResults": 24,
+        "safeSearch": "strict", "order": "relevance",
+    }
+    if page_token:
+        params["pageToken"] = page_token
+    try:
+        data = await _youtube_get("search", params)
+    except HTTPException as exc:
+        if exc.detail in {"quotaExceeded", "dailyLimitExceeded"}:
+            raise HTTPException(status_code=429, detail="YouTube исчерпал дневную квоту поиска. Для её увеличения нужно одобрение Google.")
+        raise
+    items = []
+    for result in data.get("items", []):
+        video_id = result.get("id", {}).get("videoId")
+        snippet = result.get("snippet", {})
+        if not video_id:
+            continue
+        thumbs = snippet.get("thumbnails", {})
+        thumbnail = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
+        items.append({
+            "videoId": video_id, "title": snippet.get("title", "Без названия"),
+            "description": snippet.get("description", ""),
+            "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
+            "channelId": snippet.get("channelId", ""),
+            "publishedAt": snippet.get("publishedAt", ""),
+            "thumbnail": thumbnail, "kind": "videos",
+        })
+    payload = {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube",
+               "personalized": True, "interest": chosen_topic, "remainingAppSearches": remaining}
+    set_cache(cache_key, payload, max(settings.cache_ttl_seconds, 1800))
     return payload
 
 

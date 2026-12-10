@@ -15,7 +15,7 @@ from fastapi.responses import RedirectResponse
 from .config import settings
 from .db import (
     consume_oauth_state, create_account, get_account, get_oauth_account,
-    save_oauth_account, update_account_profile, merge_user_data,
+    save_oauth_account, update_account_profile, merge_user_data, get_cache, set_cache,
 )
 from .security import create_login_session, hash_password, token_hash
 
@@ -56,7 +56,8 @@ def _set_session(response: RedirectResponse, request: Request, account_id: str) 
 
 
 def _account_for_oauth(provider: str, subject: str, email: str | None, display_name: str | None,
-                       link_account_id: str | None, source_user_id: str | None) -> str:
+                       link_account_id: str | None, source_user_id: str | None,
+                       avatar_url: str | None = None) -> str:
     existing = get_oauth_account(provider, subject)
     if existing:
         account_id = str(existing["account_id"])
@@ -78,7 +79,9 @@ def _account_for_oauth(provider: str, subject: str, email: str | None, display_n
             suffix += 1
             username = f"{clean[:18]}{suffix}"
         create_account(account_id, username, username.casefold(), None, email, display_name)
-    update_account_profile(account_id, email, display_name)
+    # Only keep a verified HTTPS profile image returned by Google's userinfo endpoint.
+    safe_avatar = avatar_url if isinstance(avatar_url, str) and avatar_url.startswith("https://") else None
+    update_account_profile(account_id, email, display_name, safe_avatar)
     if source_user_id:
         merge_user_data(source_user_id, account_id)
     return account_id
@@ -284,7 +287,7 @@ async def _google_callback(code: str, state: str, request: Request):
     if info_response.is_error or not info.get("sub"):
         raise HTTPException(status_code=400, detail="Google не вернул подтверждённый профиль.")
     account_id = _account_for_oauth("google", str(info["sub"]), info.get("email"), info.get("name"),
-                                   saved.get("account_id"), saved.get("source_user_id"))
+                                   saved.get("account_id"), saved.get("source_user_id"), info.get("picture"))
     save_oauth_account("google", str(info["sub"]), account_id, info.get("email"), info.get("name"),
                        encrypt_token(token_data.get("access_token")), encrypt_token(token_data.get("refresh_token")),
                        time.time() + int(token_data.get("expires_in", 3600)))
@@ -475,6 +478,81 @@ async def youtube_playlist_items(request: Request, playlist_id: str, page_token:
     return {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
 
 
+@router.get("/api/youtube/my-videos")
+async def youtube_my_videos(request: Request, page_token: str | None = None):
+    """Read the signed-in channel's uploads playlist. No upload/write scope is requested."""
+    from .security import current_user
+    user_id = current_user(request)
+    token, _linked = await google_access_token(user_id)
+    cache_key = f"youtube-my-videos::{user_id}::{page_token or 'first'}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    headers = {"Authorization": f"Bearer {token}"}
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            channel_response = await client.get(
+                "https://www.googleapis.com/youtube/v3/channels",
+                params={"part": "snippet,contentDetails", "mine": "true", "maxResults": 1},
+                headers=headers,
+            )
+            channel_data = channel_response.json()
+            if channel_response.is_error:
+                raise HTTPException(status_code=502, detail="Не удалось получить канал YouTube. Переподключи Google / YouTube.")
+            channels = channel_data.get("items", [])
+            if not channels:
+                payload = {"items": [], "nextPageToken": None, "source": "YouTube", "channel": None}
+                set_cache(cache_key, payload, 300)
+                return payload
+
+            channel = channels[0]
+            snippet = channel.get("snippet", {})
+            uploads_id = channel.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+            if not uploads_id:
+                payload = {"items": [], "nextPageToken": None, "source": "YouTube", "channel": snippet.get("title")}
+                set_cache(cache_key, payload, 300)
+                return payload
+
+            params = {"part": "snippet,contentDetails", "playlistId": uploads_id, "maxResults": 50}
+            if page_token:
+                params["pageToken"] = page_token
+            videos_response = await client.get(
+                "https://www.googleapis.com/youtube/v3/playlistItems", params=params, headers=headers
+            )
+            videos_data = videos_response.json()
+    except httpx.RequestError:
+        raise HTTPException(status_code=502, detail="Не удалось связаться с YouTube. Попробуй ещё раз.")
+
+    if videos_response.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось загрузить список твоих видео YouTube.")
+
+    items = []
+    for row in videos_data.get("items", []):
+        item_snippet = row.get("snippet", {})
+        video_id = (row.get("contentDetails", {}).get("videoId")
+                    or item_snippet.get("resourceId", {}).get("videoId"))
+        if not video_id or item_snippet.get("title") in {"Private video", "Deleted video"}:
+            continue
+        thumbs = item_snippet.get("thumbnails", {})
+        thumbnail = (thumbs.get("maxres") or thumbs.get("high") or thumbs.get("medium")
+                     or thumbs.get("default") or {}).get("url", "")
+        items.append({
+            "videoId": video_id,
+            "title": item_snippet.get("title", "Видео"),
+            "description": item_snippet.get("description", ""),
+            "channelTitle": snippet.get("title", "Мой канал"),
+            "channelId": channel.get("id", ""),
+            "publishedAt": row.get("contentDetails", {}).get("videoPublishedAt") or item_snippet.get("publishedAt", ""),
+            "thumbnail": thumbnail,
+            "kind": "videos",
+        })
+    payload = {"items": items, "nextPageToken": videos_data.get("nextPageToken"),
+               "source": "YouTube", "channel": snippet.get("title", "Мой канал")}
+    set_cache(cache_key, payload, 300)
+    return payload
+
+
 @router.post("/api/youtube/disconnect")
 async def youtube_disconnect(request: Request):
     from .security import optional_account
@@ -525,6 +603,7 @@ async def delete_account(request: Request):
         for table in ("favorites", "history", "notes", "watch_later", "account_sessions", "oauth_accounts"):
             conn.execute(f"DELETE FROM {table} WHERE " + ("user_id=?" if table in {"favorites", "history", "notes", "watch_later"} else "account_id=?"), (account_id,))
         conn.execute("DELETE FROM search_log WHERE user_id=?", (account_id,))
+        conn.execute("DELETE FROM user_interest_log WHERE user_id=?", (account_id,))
         conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
     from fastapi.responses import JSONResponse
     response = JSONResponse({"ok": True})

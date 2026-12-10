@@ -14,7 +14,7 @@ class Settings:
     host: str = os.getenv("HOST", "0.0.0.0")
     port: int = int(os.getenv("PORT", "8000"))
     dev_mode: bool = os.getenv("DEV_MODE", "0").strip() == "1"
-    daily_search_limit: int = max(1, int(os.getenv("DAILY_SEARCH_LIMIT", "80")))
+    daily_search_limit: int = max(1, int(os.getenv("DAILY_SEARCH_LIMIT", "100")))
     cache_ttl_seconds: int = max(30, int(os.getenv("CACHE_TTL_SECONDS", "600")))
     initdata_max_age: int = max(300, int(os.getenv("TELEGRAM_INITDATA_MAX_AGE", "86400")))
     database_path: str = os.getenv("DATABASE_PATH", "data/videohub.sqlite3")

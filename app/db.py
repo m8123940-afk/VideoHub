@@ -28,6 +28,18 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_search_log_created ON search_log(created_at);
             CREATE INDEX IF NOT EXISTS idx_search_log_user ON search_log(user_id, created_at);
 
+            CREATE TABLE IF NOT EXISTS user_interest_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                query TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_interest_user_time ON user_interest_log(user_id, created_at);
+            CREATE TABLE IF NOT EXISTS app_migrations (
+                version TEXT PRIMARY KEY,
+                applied_at REAL NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS video_cache (
                 cache_key TEXT PRIMARY KEY,
                 payload TEXT NOT NULL,
@@ -69,6 +81,7 @@ def init_db() -> None:
                 password_hash TEXT,
                 email TEXT,
                 display_name TEXT,
+                avatar_url TEXT,
                 created_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS account_sessions (
@@ -109,6 +122,17 @@ def init_db() -> None:
             );
             """
         )
+        # Safe migration for databases created by an older VideoHub version.
+        account_columns = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
+        if "avatar_url" not in account_columns:
+            conn.execute("ALTER TABLE accounts ADD COLUMN avatar_url TEXT")
+        # Backfill old searches into the separate interest history once. Quota accounting
+        # continues to use search_log only, while cached searches can also be remembered.
+        migrated = conn.execute("SELECT 1 FROM app_migrations WHERE version='user_interest_log_v1'").fetchone()
+        if not migrated:
+            conn.execute("""INSERT INTO user_interest_log(user_id,query,created_at)
+                           SELECT user_id,query,created_at FROM search_log""")
+            conn.execute("INSERT INTO app_migrations(version,applied_at) VALUES('user_interest_log_v1',?)", (time.time(),))
 
 
 def get_cache(cache_key: str) -> dict[str, Any] | None:
@@ -262,14 +286,35 @@ def get_account_by_username(username_norm: str) -> dict[str, Any] | None:
 
 def get_account(account_id: str) -> dict[str, Any] | None:
     with connect() as conn:
-        row = conn.execute("SELECT id,username,email,display_name,created_at FROM accounts WHERE id=?", (account_id,)).fetchone()
+        row = conn.execute("SELECT id,username,email,display_name,avatar_url,created_at FROM accounts WHERE id=?", (account_id,)).fetchone()
     return dict(row) if row else None
 
 
-def update_account_profile(account_id: str, email: str | None, display_name: str | None) -> None:
+def update_account_profile(account_id: str, email: str | None, display_name: str | None,
+                           avatar_url: str | None = None) -> None:
     with connect() as conn:
-        conn.execute("UPDATE accounts SET email=COALESCE(?,email), display_name=COALESCE(?,display_name) WHERE id=?",
-                     (email, display_name, account_id))
+        conn.execute("""UPDATE accounts SET email=COALESCE(?,email), display_name=COALESCE(?,display_name),
+                       avatar_url=COALESCE(?,avatar_url) WHERE id=?""",
+                     (email, display_name, avatar_url, account_id))
+
+
+def record_search_interest(user_id: str, query: str) -> None:
+    clean_query = " ".join(str(query).split()).strip()[:100]
+    if not clean_query:
+        return
+    with connect() as conn:
+        conn.execute("INSERT INTO user_interest_log(user_id,query,created_at) VALUES(?,?,?)",
+                     (user_id, clean_query, time.time()))
+
+
+def list_search_interests(user_id: str, limit: int = 5) -> list[str]:
+    """Return recent, frequently used search phrases as personal interests."""
+    with connect() as conn:
+        rows = conn.execute("""SELECT query, COUNT(*) AS uses, MAX(created_at) AS last_used
+                               FROM user_interest_log WHERE user_id=? AND created_at>?
+                               GROUP BY lower(query) ORDER BY uses DESC, last_used DESC LIMIT ?""",
+                            (user_id, time.time() - 90 * 86400, max(1, min(limit, 10)))).fetchall()
+    return [str(row["query"]) for row in rows if str(row["query"]).strip()]
 
 
 def create_session(token_hash: str, account_id: str, expires_at: float) -> None:
@@ -372,6 +417,7 @@ def merge_user_data(source_user_id: str | None, target_user_id: str) -> None:
                        SELECT ?,video_id,note,updated_at FROM notes WHERE user_id=?""",
                      (target_user_id, source_user_id))
         conn.execute("UPDATE search_log SET user_id=? WHERE user_id=?", (target_user_id, source_user_id))
+        conn.execute("UPDATE user_interest_log SET user_id=? WHERE user_id=?", (target_user_id, source_user_id))
         conn.execute("DELETE FROM favorites WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM history WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM notes WHERE user_id=?", (source_user_id,))

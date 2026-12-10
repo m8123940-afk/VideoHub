@@ -52,7 +52,7 @@
     account: null, connections: [], googleConnected: false,
     status: null,
     favoriteIds: new Set(), laterIds: new Set(),
-    home: { cat: '', q: '', token: null, loading: false, mode: 'trending', items: [] },
+    home: { cat: '', q: '', token: null, loading: false, mode: 'trending', items: [], reloadAfter: false },
     results: { q: '', token: null, loading: false, items: [] },
     lastFeed: [],
     watch: { video: null, commentsToken: null, commentsOrder: 'relevance' },
@@ -497,9 +497,10 @@
 
   async function loadHome(cat = '', fallbackQ = '', append = false) {
     const h = state.home;
-    if (h.loading) return;
+    if (h.loading) { if (!append) h.reloadAfter = true; return; }
     if (!append) {
-      Object.assign(h, { cat, q: fallbackQ, token: null, mode: 'trending', items: [] });
+      const personalized = !!state.account;
+      Object.assign(h, { cat, q: fallbackQ, token: null, mode: personalized ? 'recommendations' : 'trending', items: [] });
       $('homeGrid').innerHTML = skeletonCards(12);
       $('homeNote').classList.add('hidden');
       window.scrollTo({ top: 0 });
@@ -508,11 +509,23 @@
     const reqCat = h.cat;
     try {
       let data;
-      if (h.mode === 'trending') {
+      if (h.mode === 'recommendations') {
+        const params = new URLSearchParams();
+        if (h.q) params.set('topic', h.q);
+        if (append && h.token) params.set('pageToken', h.token);
+        data = await api(`/api/recommendations?${params.toString()}`);
+        if (!append) {
+          $('homeNote').textContent = data.personalized
+            ? `Рекомендации по твоим интересам: ${data.interest}`
+            : 'Пока мало данных для персональной подборки. Здесь показываются популярные видео; поиск и просмотры помогут настроить рекомендации.';
+          $('homeNote').classList.remove('hidden');
+        }
+        data.items = await enrichVideos(data.items || []);
+      } else if (h.mode === 'trending') {
         data = await api(`/api/trending?${h.cat ? `category=${h.cat}&` : ''}${append ? `pageToken=${encodeURIComponent(h.token)}` : ''}`);
         if (!append && data.unavailable && h.q) {
           h.mode = 'search';
-          $('homeNote').textContent = 'Подборка популярного для этой категории недоступна в регионе — показываем результаты поиска.';
+          $('homeNote').textContent = 'Для этой категории нет отдельной подборки. Показываем видео по теме.';
           $('homeNote').classList.remove('hidden');
         }
       }
@@ -527,14 +540,20 @@
       state.lastFeed = h.items;
       if (!append) $('homeGrid').innerHTML = '';
       if (!h.items.length) {
-        $('homeGrid').innerHTML = emptyHtml('home', 'Здесь пока пусто', 'Попробуй другую категорию или воспользуйся поиском.');
+        $('homeGrid').innerHTML = emptyHtml('home', 'Здесь пока пусто', 'Попробуй другую тему или воспользуйся поиском.');
       } else $('homeGrid').insertAdjacentHTML('beforeend', items.map(cardHtml).join(''));
       h.token = data.nextPageToken || null;
       loadChannels(items.map((v) => v.channelId));
     } catch (err) {
       if (!append) $('homeGrid').innerHTML = emptyHtml('home', 'Не удалось загрузить видео', err.message, '<button class="btn btn-tonal" onclick="location.reload()">Повторить</button>');
       else toast(err.message);
-    } finally { h.loading = false; }
+    } finally {
+      h.loading = false;
+      if (h.reloadAfter && state.route?.name === 'home') {
+        h.reloadAfter = false;
+        loadHome(h.cat, h.q, false);
+      }
+    }
   }
   observeSentinel('homeSentinel', () => { if (state.route?.name === 'home' && state.home.items.length) loadHome(state.home.cat, state.home.q, true); });
 
@@ -920,6 +939,7 @@
     liked: { title: 'Понравившиеся', sub: 'Видео, которые тебе понравились на YouTube', icon: 'like', path: '/api/youtube/liked', layout: 'grid', oauth: true, empty: 'Понравившихся видео не найдено' },
     subscriptions: { title: 'Подписки', sub: 'Каналы, на которые ты подписан на YouTube', icon: 'subs', oauth: true },
     playlists: { title: 'Плейлисты', sub: 'Коллекции VideoHub и плейлисты YouTube', icon: 'playlist' },
+    'my-videos': { title: 'Мои видео', sub: 'Ролики, опубликованные на твоём YouTube-канале · только чтение', icon: 'library', path: '/api/youtube/my-videos', layout: 'grid', oauth: true, empty: 'На канале пока нет опубликованных видео' },
   };
   function connectPrompt(f) {
     if (!state.account) return emptyHtml(f.icon, 'Войди в аккаунт', 'Войди через Google, чтобы видеть данные YouTube.', '<a class="btn btn-accent" href="#/account">Войти</a>');
@@ -1054,10 +1074,11 @@
   async function renderYou() {
     const a = state.account;
     $('youHead').innerHTML = a
-      ? `<span class="avatar avatar-xl lettered">${esc((a.display_name || a.username || '?')[0])}</span><div><h1>${esc(a.display_name || a.username || 'Аккаунт')}</h1><span class="muted">${esc(a.username ? '@' + a.username : a.email || '')}</span><br><a class="btn btn-tonal" href="#/account">Управление аккаунтом</a></div>`
+      ? `${accountAvatarMarkup(a, 'avatar avatar-xl')}<div><h1>${esc(a.display_name || a.username || 'Аккаунт')}</h1><span class="muted">${esc(a.username ? '@' + a.username : a.email || '')}</span><br><a class="btn btn-tonal" href="#/account">Управление аккаунтом</a></div>`
       : `<span class="avatar avatar-xl">${icon('user')}</span><div><h1>Гость</h1><span class="muted">Войди, чтобы синхронизировать библиотеку</span><br><a class="btn btn-accent" href="#/account">Войти</a></div>`;
     const shelves = [['history', '/api/history'], ['watch-later', '/api/watch-later'], ['favorites', '/api/favorites']];
     $('youShelves').innerHTML = shelves.map(([k]) => `<section class="shelf"><div class="shelf-head"><h2>${icon(FEEDS[k].icon)}${FEEDS[k].title}</h2><a class="btn btn-outline" href="#/feed/${k}">Все</a></div><div class="shelf-row" id="shelf-${k}"><div class="sk sk-thumb"></div><div class="sk sk-thumb"></div></div></section>`).join('')
+      + `<section class="shelf"><div class="shelf-head"><h2>${icon('library')}Мои видео</h2><a class="btn btn-outline" href="#/feed/my-videos">Открыть</a></div><p class="muted">Твои опубликованные ролики на YouTube · только просмотр</p></section>`
       + `<section class="shelf"><div class="shelf-head"><h2>${icon('playlist')}Плейлисты</h2><a class="btn btn-outline" href="#/feed/playlists">Все</a></div></section>`
       + `<section class="shelf"><div class="shelf-head"><h2>${icon('like')}Понравившиеся</h2><a class="btn btn-outline" href="#/feed/liked">Открыть</a></div></section>`;
     await Promise.all(shelves.map(async ([k, path]) => {
@@ -1127,6 +1148,7 @@
   $('googleConnectButton').addEventListener('click', () => startOAuth('google'));
 
   async function refreshAccount() {
+    const previousAccountId = state.account?.id || null;
     try {
       const data = await api('/api/account');
       state.account = data.authenticated ? data.account : null;
@@ -1136,8 +1158,23 @@
       state.account = null; state.connections = []; state.googleConnected = false;
     }
     paintAccount();
+    if (previousAccountId !== (state.account?.id || null)) {
+      state.home.items = []; state.home.token = null;
+      if (state.route?.name === 'home') {
+        if (state.home.loading) state.home.reloadAfter = true;
+        else loadHome('', '', false);
+      }
+    }
     if (state.googleConnected && !state.subs) fetchSubscriptions().then(renderSideSubs).catch(() => {});
     else renderSideSubs();
+  }
+  function accountAvatarMarkup(account, classes = 'avatar') {
+    if (!account) return `<span class="${classes}">${icon('user')}</span>`;
+    const name = account.display_name || account.username || 'Аккаунт';
+    const image = typeof account.avatar_url === 'string' && account.avatar_url.startsWith('https://')
+      ? `<img src="${esc(account.avatar_url)}" alt="" referrerpolicy="no-referrer">`
+      : esc((name[0] || '?').toUpperCase());
+    return `<span class="${classes}${image.startsWith('<img') ? '' : ' lettered'}">${image}</span>`;
   }
   function paintAccount() {
     const a = state.account;
@@ -1145,15 +1182,14 @@
     $('accountSignedIn').classList.toggle('hidden', !a);
     $('menuLogout').classList.toggle('hidden', !a);
     const name = a ? (a.display_name || a.username || 'Аккаунт') : 'Гость';
-    const letter = esc((name || '?')[0]);
-    const av = a ? `<span class="avatar lettered">${letter}</span>` : `<span class="avatar">${icon('user')}</span>`;
-    $('topAvatar').outerHTML = av.replace('class="avatar', 'id="topAvatar" class="avatar');
-    $('menuAvatar').outerHTML = (a ? `<span class="avatar avatar-lg lettered">${letter}</span>` : `<span class="avatar avatar-lg">${icon('user')}</span>`).replace('class="avatar', 'id="menuAvatar" class="avatar');
+    $('topAvatar').outerHTML = accountAvatarMarkup(a, 'avatar').replace('class="avatar', 'id="topAvatar" class="avatar');
+    $('menuAvatar').outerHTML = accountAvatarMarkup(a, 'avatar avatar-lg').replace('class="avatar', 'id="menuAvatar" class="avatar');
     $('menuName').textContent = name;
     $('menuSub').textContent = a ? (a.username ? `@${a.username}` : a.email || '') : 'Войди, чтобы синхронизировать';
     if (!a) return;
-    $('profileAvatar').outerHTML = `<span class="avatar avatar-xl lettered" id="profileAvatar">${letter}</span>`;
-    $('profileName').textContent = a.username ? `@${a.username}` : name;
+    $('profileAvatar').outerHTML = accountAvatarMarkup(a, 'avatar avatar-xl').replace('class="avatar', 'id="profileAvatar" class="avatar');
+    $('profileName').textContent = name;
+    $('profileUsername').textContent = a.username ? `Имя пользователя: @${a.username}` : 'Имя пользователя не задано';
     $('profileEmail').textContent = a.email || 'Аккаунт VideoHub · синхронизация включена';
     $('connectionList').innerHTML = state.connections.length ? state.connections.map((c) => `
       <div class="conn">${c.provider === 'google' ? GOOGLE_SVG : APPLE_SVG}
@@ -1222,7 +1258,7 @@
     document.body.classList.toggle('route-watch', route.name === 'watch');
     document.body.classList.toggle('route-shorts', route.name === 'shorts');
     const key = navKey(route);
-    const mobileYou = ['history', 'watch-later', 'favorites', 'liked', 'playlists', 'account', 'you'].includes(key);
+    const mobileYou = ['history', 'watch-later', 'favorites', 'liked', 'playlists', 'my-videos', 'account', 'you'].includes(key);
     qsa('[data-route]').forEach((a) => a.classList.toggle('active', a.dataset.route === key || (a.classList.contains('bn-item') && a.dataset.route === 'you' && mobileYou)));
     if (route.name !== 'watch') document.title = 'VideoHub';
 
@@ -1269,7 +1305,7 @@
     try {
       const status = await api('/api/status');
       state.status = status;
-      $('statusText').textContent = status.ready ? `Поиск подключён · ${status.searchLimit} запросов/24 ч` : status.message;
+      $('statusText').textContent = status.ready ? `Поиск подключён · лимит VideoHub: ${status.searchLimit}/24 ч` : status.message;
       $('statusDot').classList.toggle('ok', !!status.ready);
       if (!status.ready) $('notifDot').classList.remove('hidden');
     } catch (err) { $('statusText').textContent = err.message; }
