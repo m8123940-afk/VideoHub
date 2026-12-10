@@ -266,6 +266,9 @@ async def watch_later_delete(video_id: str, user_id: str = Depends(current_user)
 # so they are not counted against the app's search.list limit.
 
 CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+import os
+# Country for the "Popular" chart. UZ has no chart on YouTube, so a supported neighbour is used.
+TRENDING_REGION = (os.getenv("TRENDING_REGION", "KZ").strip().upper() or "KZ")[:2]
 CATEGORY_RE = re.compile(r"^\d{1,3}$")
 
 
@@ -328,13 +331,20 @@ async def trending(
     if cached is not None:
         return cached
     params: dict[str, Any] = {"part": "snippet,statistics,contentDetails", "chart": "mostPopular",
-                              "regionCode": "UZ", "hl": "ru", "maxResults": 24}
+                              "regionCode": TRENDING_REGION, "hl": "ru", "maxResults": 24}
     if category:
         params["videoCategoryId"] = category
     if page_token:
         params["pageToken"] = page_token
     try:
-        data = await _youtube_get("videos", params)
+        try:
+            data = await _youtube_get("videos", params)
+        except HTTPException as exc:
+            # The "most popular" chart isn't published for every country (e.g. UZ → invalidRegionCode).
+            if exc.detail != "invalidRegionCode":
+                raise
+            params.pop("regionCode", None)
+            data = await _youtube_get("videos", params)
     except HTTPException as exc:
         if exc.status_code in {404, 502} and category:
             # The chart isn't available for every category in every region.

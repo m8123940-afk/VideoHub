@@ -93,6 +93,12 @@ def init_db() -> None:
                 FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
             );
             CREATE INDEX IF NOT EXISTS idx_oauth_account ON oauth_accounts(account_id, provider);
+            CREATE TABLE IF NOT EXISTS oauth_handoff (
+                state TEXT PRIMARY KEY,
+                source_user_id TEXT NOT NULL,
+                account_id TEXT,
+                created_at REAL NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS oauth_states (
                 state TEXT PRIMARY KEY,
                 provider TEXT NOT NULL,
@@ -373,3 +379,32 @@ def merge_user_data(source_user_id: str | None, target_user_id: str) -> None:
                        SELECT ?,video_id,item_json,created_at FROM watch_later WHERE user_id=?""",
                      (target_user_id, source_user_id))
         conn.execute("DELETE FROM watch_later WHERE user_id=?", (source_user_id,))
+
+
+# ---- OAuth hand-off: sign in in the external browser, finish inside Telegram ----
+
+def create_handoff(state: str, source_user_id: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM oauth_handoff WHERE created_at<?", (time.time() - 900,))
+        conn.execute("INSERT OR REPLACE INTO oauth_handoff(state,source_user_id,account_id,created_at) VALUES(?,?,NULL,?)",
+                     (state, source_user_id, time.time()))
+
+
+def complete_handoff(state: str, account_id: str) -> bool:
+    with connect() as conn:
+        cur = conn.execute("UPDATE oauth_handoff SET account_id=? WHERE state=? AND created_at>?",
+                           (account_id, state, time.time() - 900))
+        return cur.rowcount > 0
+
+
+def take_handoff(state: str, source_user_id: str) -> tuple[bool, str | None]:
+    """Returns (exists, account_id). Consumes the row once completed."""
+    with connect() as conn:
+        row = conn.execute("SELECT * FROM oauth_handoff WHERE state=? AND source_user_id=? AND created_at>?",
+                           (state, source_user_id, time.time() - 900)).fetchone()
+        if not row:
+            return False, None
+        if row["account_id"]:
+            conn.execute("DELETE FROM oauth_handoff WHERE state=?", (state,))
+            return True, str(row["account_id"])
+        return True, None

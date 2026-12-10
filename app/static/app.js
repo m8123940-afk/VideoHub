@@ -8,8 +8,39 @@
   const inTelegram = !!(tg && tg.initData);
   if (tg) { try { tg.ready(); tg.expand(); } catch (_) {} }
 
+  // Full-screen + safe areas (Telegram Bot API 8.0+). Older clients simply ignore these calls.
+  function applySafeAreas() {
+    if (!tg) return;
+    const sa = tg.safeAreaInset || {}, csa = tg.contentSafeAreaInset || {};
+    const root = document.documentElement.style;
+    const full = !!tg.isFullscreen;
+    root.setProperty('--tg-top', full ? `${(sa.top || 0) + (csa.top || 0)}px` : '0px');
+    root.setProperty('--tg-bottom', full ? `${(sa.bottom || 0) + (csa.bottom || 0)}px` : '0px');
+    const label = document.getElementById('menuFullscreenLabel');
+    if (label) label.textContent = full ? 'Выйти из полноэкранного режима' : 'Полный экран';
+  }
+  function canFullscreen() { return !!(tg && tg.requestFullscreen && tg.isVersionAtLeast?.('8.0')); }
+  function enterFullscreen() {
+    if (canFullscreen()) { try { tg.requestFullscreen(); } catch (_) {} return; }
+    if (!tg && document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+  }
+  function toggleFullscreen() {
+    if (tg && canFullscreen()) { try { tg.isFullscreen ? tg.exitFullscreen() : tg.requestFullscreen(); } catch (_) {} return; }
+    if (document.fullscreenElement) document.exitFullscreen?.(); else document.documentElement.requestFullscreen?.().catch(() => {});
+  }
+  if (tg) {
+    try { if (tg.isVersionAtLeast?.('7.7')) tg.disableVerticalSwipes(); } catch (_) {}
+    ['fullscreenChanged', 'safeAreaChanged', 'contentSafeAreaChanged', 'viewportChanged'].forEach((ev) => { try { tg.onEvent(ev, applySafeAreas); } catch (_) {} });
+    try { tg.onEvent('fullscreenFailed', () => {}); } catch (_) {}
+    // Open in full screen on phones by default (user can leave it from the account menu).
+    if (/android|iphone|ipad|ios/i.test(tg.platform || '') && localStorage.getItem('videohub-fullscreen') !== 'off') enterFullscreen();
+    applySafeAreas();
+  }
+
   // ---------------------------------------------------------------- Basics
   const $ = (id) => document.getElementById(id);
+  const GOOGLE_SVG = '<svg class="brand-ic" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>';
+  const APPLE_SVG = '<svg class="brand-ic apple-ic" viewBox="0 0 814 1000" aria-hidden="true"><path fill="currentColor" d="M788.1 340.9c-5.8 4.5-108.2 62.2-108.2 190.5 0 148.4 130.3 200.9 134.2 202.2-.6 3.2-20.7 71.9-68.7 141.9-42.8 61.6-87.5 123.1-155.5 123.1s-85.5-39.5-164-39.5c-76.5 0-103.7 40.8-165.9 40.8s-105.6-57-155.5-127C46.7 790.7 0 663 0 541.8c0-194.4 126.4-297.5 250.8-297.5 66.1 0 121.2 43.4 162.7 43.4 39.5 0 101.1-46 176.3-46 28.5 0 130.9 2.6 198.3 99.2zm-234-181.5c31.1-36.9 53.1-88.1 53.1-139.3 0-7.1-.6-14.3-1.9-20.1-50.6 1.9-110.8 33.7-147.1 75.8-28.5 32.4-55.1 83.6-55.1 135.5 0 7.8 1.3 15.6 1.9 18.1 3.2.6 8.4 1.3 13.6 1.3 45.4 0 102.5-30.4 135.5-71.3z"/></svg>';
   const qsa = (sel, root = document) => Array.from(root.querySelectorAll(sel));
   const POLICY_VERSION = '2026-12-03';
   const initData = tg?.initData || '';
@@ -338,6 +369,7 @@
     document.documentElement.dataset.theme = theme;
     try { localStorage.setItem('videohub-theme', theme); } catch (_) {}
     const bg = theme === 'light' ? '#ffffff' : '#0f0f11';
+    applySafeAreas();
     document.querySelector('meta[name="theme-color"]').setAttribute('content', bg);
     $('menuThemeLabel').textContent = `Тема: ${theme === 'light' ? 'светлая' : 'тёмная'}`;
     if (tg) { try { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); tg.setBottomBarColor?.(bg); } catch (_) {} }
@@ -345,6 +377,11 @@
   const toggleTheme = () => applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
   $('themeToggle').addEventListener('click', toggleTheme);
   $('menuTheme').addEventListener('click', toggleTheme);
+  $('menuFullscreen').addEventListener('click', () => {
+    $('accountPopover').classList.add('hidden');
+    if (tg) localStorage.setItem('videohub-fullscreen', tg.isFullscreen ? 'off' : 'on');
+    toggleFullscreen();
+  });
   if (!localStorage.getItem('videohub-theme') && tg?.colorScheme) applyTheme(tg.colorScheme);
   else applyTheme(document.documentElement.dataset.theme || 'dark');
 
@@ -1056,16 +1093,32 @@
     } catch (err) { toast(err.message); }
     finally { $('accountSubmit').disabled = false; }
   });
+  let oauthPoll = null;
   async function startOAuth(provider) {
     const buttons = [$('googleLoginButton'), $('appleLoginButton'), $('googleConnectButton')];
     buttons.forEach((b) => { b.disabled = true; });
     try {
-      const data = await api(`/api/auth/${provider}/start`, { method: 'POST', body: '{}' });
-      if (inTelegram && tg.openLink && provider === 'google') {
-        // Google blocks OAuth inside embedded webviews; continue in the external browser.
-        toast('Продолжи вход в открывшемся браузере');
-      }
-      window.location.href = data.authUrl;
+      // Google refuses sign-in inside embedded web views (Telegram), so in Telegram the
+      // sign-in runs in the system browser and the Mini App picks up the session afterwards.
+      const handoff = inTelegram;
+      const data = await api(`/api/auth/${provider}/start`, { method: 'POST', body: JSON.stringify({ handoff }) });
+      if (!handoff) { window.location.href = data.authUrl; return; }
+      try { tg.openLink(data.authUrl, { try_instant_view: false }); } catch (_) { window.open(data.authUrl, '_blank'); }
+      toast('Заверши вход в браузере и вернись в Telegram');
+      clearInterval(oauthPoll);
+      const started = Date.now();
+      oauthPoll = setInterval(async () => {
+        if (Date.now() - started > 10 * 60 * 1000) { clearInterval(oauthPoll); return; }
+        try {
+          const st = await api(`/api/auth/handoff/${encodeURIComponent(data.state)}`);
+          if (st.status === 'done') {
+            clearInterval(oauthPoll);
+            toast(provider === 'google' ? 'Google подключён' : 'Вход через Apple выполнен');
+            state.subs = null;
+            await refreshAccount(); await loadLibraryIds();
+          } else if (st.status === 'expired') clearInterval(oauthPoll);
+        } catch (_) {}
+      }, 2500);
     } catch (err) { toast(err.message); }
     finally { buttons.forEach((b) => { b.disabled = false; }); }
   }
@@ -1103,7 +1156,7 @@
     $('profileName').textContent = a.username ? `@${a.username}` : name;
     $('profileEmail').textContent = a.email || 'Аккаунт VideoHub · синхронизация включена';
     $('connectionList').innerHTML = state.connections.length ? state.connections.map((c) => `
-      <div class="conn">${c.provider === 'google' ? '<span class="g-mark">G</span>' : '<span class="apple-mark"></span>'}
+      <div class="conn">${c.provider === 'google' ? GOOGLE_SVG : APPLE_SVG}
       <span><b>${c.provider === 'google' ? 'Google / YouTube' : 'Apple'}</b><small>${esc(c.email || c.display_name || 'Подключено')}</small></span>
       <em>${icon('check')}Подключено</em></div>`).join('') : '<p class="hint">Пока не подключено ни одного внешнего аккаунта.</p>';
     $('googleConnectLabel').textContent = state.googleConnected ? 'Переподключить Google / YouTube' : 'Подключить Google / YouTube';

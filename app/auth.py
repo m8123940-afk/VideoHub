@@ -149,7 +149,7 @@ async def account_info(request: Request):
     return {"authenticated": bool(account), "account": account, "connections": list_account_connections(account_id)}
 
 
-async def _start_oauth(provider: str, request: Request):
+async def _start_oauth(provider: str, request: Request, handoff: bool = False):
     from .security import current_user, optional_account
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
@@ -176,7 +176,10 @@ async def _start_oauth(provider: str, request: Request):
             "include_granted_scopes": "true",
             "prompt": "consent select_account",
         }
-        return {"authUrl": "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params)}
+        if handoff and source_user:
+            from .db import create_handoff
+            create_handoff(state, source_user)
+        return {"authUrl": "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params), "state": state}
     missing = [key for key, value in (("APPLE_CLIENT_ID", settings.apple_client_id),
                                        ("APPLE_TEAM_ID", settings.apple_team_id),
                                        ("APPLE_KEY_ID", settings.apple_key_id),
@@ -193,17 +196,63 @@ async def _start_oauth(provider: str, request: Request):
         "state": state,
         "nonce": nonce,
     }
-    return {"authUrl": "https://appleid.apple.com/auth/authorize?" + urlencode(params)}
+    if handoff and source_user:
+        from .db import create_handoff
+        create_handoff(state, source_user)
+    return {"authUrl": "https://appleid.apple.com/auth/authorize?" + urlencode(params), "state": state}
+
+
+async def _wants_handoff(request: Request) -> bool:
+    try:
+        body = await request.json()
+        return bool(body.get("handoff")) if isinstance(body, dict) else False
+    except Exception:
+        return False
 
 
 @router.post("/api/auth/google/start")
 async def google_start(request: Request):
-    return await _start_oauth("google", request)
+    return await _start_oauth("google", request, await _wants_handoff(request))
 
 
 @router.post("/api/auth/apple/start")
 async def apple_start(request: Request):
-    return await _start_oauth("apple", request)
+    return await _start_oauth("apple", request, await _wants_handoff(request))
+
+
+HANDOFF_PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VideoHub — вход выполнен</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#0f0f11;color:#f4f4f5;font:16px/1.5 system-ui,sans-serif;text-align:center;padding:24px}
+img{width:96px;height:96px;border-radius:22px}h1{font-size:22px;margin:16px 0 8px}p{color:#aaaab2;margin:0}</style></head>
+<body><div><img src="/static/icon-192.png" alt=""><h1>Вход выполнен</h1><p>Вернись в Telegram — VideoHub подхватит аккаунт автоматически.<br>Эту вкладку можно закрыть.</p></div></body></html>"""
+
+
+def _finish(request: Request, state: str, account_id: str):
+    from .db import complete_handoff
+    from fastapi.responses import HTMLResponse
+    if complete_handoff(state, account_id):
+        response = HTMLResponse(HANDOFF_PAGE)
+    else:
+        response = RedirectResponse("/", status_code=303)
+    _set_session(response, request, account_id)
+    return response
+
+
+@router.get("/api/auth/handoff/{state}")
+async def handoff_status(state: str, request: Request):
+    """Polled by the Mini App while the user signs in in the external browser."""
+    from .security import current_user
+    from .db import take_handoff
+    from fastapi.responses import JSONResponse
+    if len(state) > 100:
+        raise HTTPException(status_code=400, detail="Некорректный запрос.")
+    exists, account_id = take_handoff(state, current_user(request))
+    if not exists:
+        return JSONResponse({"status": "expired"})
+    if not account_id:
+        return JSONResponse({"status": "pending"})
+    response = JSONResponse({"status": "done"})
+    _set_session(response, request, account_id)
+    return response
 
 
 async def _google_callback(code: str, state: str, request: Request):
@@ -239,9 +288,7 @@ async def _google_callback(code: str, state: str, request: Request):
     save_oauth_account("google", str(info["sub"]), account_id, info.get("email"), info.get("name"),
                        encrypt_token(token_data.get("access_token")), encrypt_token(token_data.get("refresh_token")),
                        time.time() + int(token_data.get("expires_in", 3600)))
-    response = RedirectResponse("/", status_code=303)
-    _set_session(response, request, account_id)
-    return response
+    return _finish(request, state, account_id)
 
 
 @router.get("/auth/google/callback")
@@ -288,9 +335,7 @@ async def _apple_callback(request: Request):
     account_id = _account_for_oauth("apple", str(claims["sub"]), email, email,
                                    saved.get("account_id"), saved.get("source_user_id"))
     save_oauth_account("apple", str(claims["sub"]), account_id, email, email)
-    response = RedirectResponse("/", status_code=303)
-    _set_session(response, request, account_id)
-    return response
+    return _finish(request, state, account_id)
 
 
 @router.post("/auth/apple/callback")
