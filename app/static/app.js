@@ -1,263 +1,1073 @@
+/* VideoHub front-end. Vanilla JS, no build step.
+   Backend contracts: /api/* (FastAPI). Player: YouTube IFrame Player API. */
 (() => {
-  const tg = window.Telegram?.WebApp;
-  if (tg) {
-    tg.ready();
-    tg.expand();
-    try { tg.setHeaderColor('#090b16'); tg.setBackgroundColor('#090b16'); } catch (_) {}
-  }
+  'use strict';
 
+  // ---------------------------------------------------------------- Telegram
+  const tg = window.Telegram?.WebApp;
+  const inTelegram = !!(tg && tg.initData);
+  if (tg) { try { tg.ready(); tg.expand(); } catch (_) {} }
+
+  // ---------------------------------------------------------------- Basics
   const $ = (id) => document.getElementById(id);
-  const state = {
-    view: 'home', library: 'favorites', accountData: 'subscriptions', authMode: 'login',
-    query: '', nextPageToken: null, currentVideo: null, favoriteIds: new Set(),
-    accountNextPageToken: null, shortsQuery: '#Shorts', searchKind: 'videos',
-  };
-  const initData = tg?.initData || '';
+  const qsa = (sel, root = document) => Array.from(root.querySelectorAll(sel));
   const POLICY_VERSION = '2026-12-03';
-  const apiHeaders = { 'Content-Type': 'application/json', 'X-Telegram-Init-Data': initData };
+  const initData = tg?.initData || '';
+  const mqMobile = window.matchMedia('(max-width: 791px)');
+  const mqTablet = window.matchMedia('(min-width: 792px) and (max-width: 1311px)');
+
+  const state = {
+    route: null,
+    account: null, connections: [], googleConnected: false,
+    status: null,
+    favoriteIds: new Set(), laterIds: new Set(),
+    home: { cat: '', q: '', token: null, loading: false, mode: 'trending', items: [] },
+    results: { q: '', token: null, loading: false, items: [] },
+    lastFeed: [],
+    watch: { video: null, commentsToken: null, commentsOrder: 'relevance' },
+    shorts: { items: [], token: null, loading: false, query: '#Shorts', active: -1, player: null, loaded: false },
+    feed: { kind: '', token: null },
+    authMode: 'login',
+    subs: null,
+  };
+  const channelCache = new Map(); // channelId -> {thumbnail, subscriberCount, title, handle}
+  const videoCache = new Map();   // videoId -> enriched video
 
   function toast(message) {
     const node = $('toast');
     node.textContent = message;
     node.classList.add('show');
-    clearTimeout(toast.timer);
-    toast.timer = setTimeout(() => node.classList.remove('show'), 3200);
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => node.classList.remove('show'), 3200);
   }
 
   async function api(path, options = {}) {
     const response = await fetch(path, {
       credentials: 'same-origin', ...options,
-      headers: { ...apiHeaders, 'X-VideoHub-Policy': localStorage.getItem('videohub-policy') || '', ...(options.headers || {}) },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Telegram-Init-Data': initData,
+        'X-VideoHub-Policy': localStorage.getItem('videohub-policy') || '',
+        ...(options.headers || {}),
+      },
     });
     let data = {};
     try { data = await response.json(); } catch (_) {}
-    if (!response.ok) throw new Error(data.detail || 'Не удалось выполнить запрос.');
+    if (response.status === 429 && !options._retried && /Подожди/.test(data.detail || '')) {
+      // Backend enforces a 2-second pause between real search calls — wait and retry once.
+      await new Promise((r) => setTimeout(r, 2200));
+      return api(path, { ...options, _retried: true });
+    }
+    if (!response.ok) {
+      const err = new Error(typeof data.detail === 'string' ? data.detail : 'Не удалось выполнить запрос.');
+      err.status = response.status;
+      throw err;
+    }
     return data;
   }
 
-  function escapeHtml(value) {
-    return String(value ?? '').replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const decodeEntities = (s) => { const t = document.createElement('textarea'); t.innerHTML = s ?? ''; return t.value; };
+  const icon = (name, cls = '') => `<svg class="ic ${cls}"><use href="#i-${name}"/></svg>`;
+
+  // ---------------------------------------------------------------- Formatters (ru)
+  function plural(n, one, few, many) {
+    const m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return one;
+    if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+    return many;
+  }
+  function compact(n) {
+    n = Number(n);
+    if (!Number.isFinite(n)) return '';
+    const f = (x) => x.toLocaleString('ru-RU', { maximumFractionDigits: x < 10 ? 1 : 0 });
+    if (n >= 1e9) return `${f(n / 1e9)} млрд`;
+    if (n >= 1e6) return `${f(n / 1e6)} млн`;
+    if (n >= 1e3) return `${f(n / 1e3)} тыс.`;
+    return String(n);
+  }
+  function viewsText(n) {
+    if (n === undefined || n === null || n === '') return '';
+    n = Number(n);
+    if (n < 1000) return `${n} ${plural(n, 'просмотр', 'просмотра', 'просмотров')}`;
+    return `${compact(n)} просмотров`;
+  }
+  function timeAgo(iso) {
+    if (!iso) return '';
+    const d = new Date(iso); const s = (Date.now() - d.getTime()) / 1000;
+    if (!Number.isFinite(s)) return '';
+    const u = [[31536000, 'год', 'года', 'лет'], [2592000, 'месяц', 'месяца', 'месяцев'], [604800, 'неделю', 'недели', 'недель'],
+      [86400, 'день', 'дня', 'дней'], [3600, 'час', 'часа', 'часов'], [60, 'минуту', 'минуты', 'минут']];
+    for (const [sec, a, b, c] of u) {
+      if (s >= sec) { const n = Math.floor(s / sec); return `${n} ${plural(n, a, b, c)} назад`; }
+    }
+    return 'только что';
+  }
+  function fullDate(iso) {
+    if (!iso) return '';
+    try { return new Date(iso).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric' }); } catch (_) { return ''; }
+  }
+  function isoDuration(iso) {
+    const m = /^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso || '');
+    if (!m) return '';
+    const h = (+m[1] || 0) * 24 + (+m[2] || 0), mi = +m[3] || 0, se = +m[4] || 0;
+    if (!h && !mi && !se) return '';
+    const pad = (x) => String(x).padStart(2, '0');
+    return h ? `${h}:${pad(mi)}:${pad(se)}` : `${mi}:${pad(se)}`;
+  }
+  function linkify(text) {
+    return esc(text).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+  }
+  const ytWatchUrl = (id) => `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
+  const ytChannelUrl = (id) => id ? `https://www.youtube.com/channel/${encodeURIComponent(id)}` : 'https://www.youtube.com';
+  const thumbFor = (v) => v.thumbnail || `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`;
+
+  // Payload accepted by the backend VideoPayload model
+  function toPayload(v, kind) {
+    return {
+      videoId: v.videoId,
+      title: decodeEntities(v.title || 'Видео').slice(0, 300),
+      description: (v.description || '').slice(0, 1000),
+      channelTitle: decodeEntities(v.channelTitle || 'Канал YouTube').slice(0, 200),
+      publishedAt: (v.publishedAt || '').slice(0, 40),
+      thumbnail: (v.thumbnail || '').slice(0, 1000),
+      kind: kind || (v.kind === 'shorts' ? 'shorts' : 'videos'),
+    };
   }
 
-  function setNav(view) {
-    state.view = view;
-    document.querySelectorAll('.nav-item').forEach((button) => button.classList.toggle('active', button.dataset.view === view));
-    const homeLike = view === 'home' || view === 'search';
-    $('homeView').classList.toggle('hidden', !homeLike);
-    $('categoriesBlock').classList.toggle('hidden', view !== 'home');
-    $('resultsSection').classList.toggle('hidden', view !== 'search');
-    $('shortsSection').classList.toggle('hidden', view !== 'shorts');
-    $('librarySection').classList.toggle('hidden', view !== 'library');
-    $('accountSection').classList.toggle('hidden', view !== 'account');
-    $('emptyState').classList.toggle('hidden', view !== 'home');
-    if (view === 'search') {
-      $('searchInput').focus();
-      $('homeView').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  // ---------------------------------------------------------------- Data enrichment (real YouTube data)
+  async function enrichVideos(items) {
+    const missing = items.filter((v) => v.videoId && v.viewCount === undefined && !videoCache.has(v.videoId)).map((v) => v.videoId);
+    for (let i = 0; i < missing.length; i += 50) {
+      try {
+        const data = await api(`/api/videos?ids=${missing.slice(i, i + 50).join(',')}`);
+        (data.items || []).forEach((d) => videoCache.set(d.videoId, d));
+      } catch (_) { break; }
     }
-    if (view === 'library') loadLibrary(state.library);
-    if (view === 'account') refreshAccount();
-    if (view === 'shorts' && !$('shortsGrid').children.length) runSearch('#Shorts', false, 'shorts');
+    return items.map((v) => {
+      const d = videoCache.get(v.videoId);
+      if (!d) return v;
+      return { ...d, ...v, viewCount: d.viewCount, likeCount: d.likeCount, commentCount: d.commentCount,
+        duration: d.duration, channelId: v.channelId || d.channelId, description: d.description || v.description,
+        liveBroadcastContent: d.liveBroadcastContent };
+    });
   }
-  document.querySelectorAll('.nav-item').forEach((button) => button.addEventListener('click', () => setNav(button.dataset.view)));
-
-  function renderCards(items, target, emptyText) {
-    target.innerHTML = '';
-    if (!items?.length) {
-      target.innerHTML = `<div class="empty-state"><div class="empty-icon">✦</div><b>${escapeHtml(emptyText)}</b></div>`;
-      return;
+  async function loadChannels(ids) {
+    const need = [...new Set(ids.filter((id) => id && !channelCache.has(id)))];
+    for (let i = 0; i < need.length; i += 50) {
+      const chunk = need.slice(i, i + 50);
+      chunk.forEach((id) => channelCache.set(id, null));
+      try {
+        const data = await api(`/api/channels?ids=${chunk.join(',')}`);
+        (data.items || []).forEach((c) => channelCache.set(c.channelId, c));
+      } catch (_) {}
     }
-    items.forEach((video) => {
-      const card = document.createElement('article');
-      card.className = 'video-card';
-      const image = video.thumbnail || `https://i.ytimg.com/vi/${encodeURIComponent(video.videoId)}/hqdefault.jpg`;
-      card.innerHTML = `
-        <div class="thumb-wrap"><img loading="lazy" src="${escapeHtml(image)}" alt="Обложка видео"><span class="play-badge">▶</span></div>
-        <div class="video-copy"><p class="video-title">${escapeHtml(video.title)}</p><div class="video-channel">${escapeHtml(video.channelTitle)}</div></div>`;
-      card.addEventListener('click', () => openPlayer(video));
-      target.appendChild(card);
+    paintAvatars();
+  }
+  function avatarHtml(channelId, name, cls = '') {
+    const c = channelId ? channelCache.get(channelId) : null;
+    const letter = esc((decodeEntities(name || '?').trim()[0] || '?'));
+    if (c?.thumbnail) return `<span class="avatar ${cls}" data-ch="${esc(channelId)}"><img src="${esc(c.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer"></span>`;
+    return `<span class="avatar lettered ${cls}" data-ch="${esc(channelId || '')}" data-letter="${letter}">${letter}</span>`;
+  }
+  function paintAvatars() {
+    qsa('.avatar[data-ch]').forEach((node) => {
+      const c = channelCache.get(node.dataset.ch);
+      if (c?.thumbnail && !node.querySelector('img')) {
+        node.classList.remove('lettered');
+        node.innerHTML = `<img src="${esc(c.thumbnail)}" alt="" loading="lazy" referrerpolicy="no-referrer">`;
+      }
     });
   }
 
-  async function runSearch(query, append = false, kind = 'videos') {
-    const clean = query.trim();
-    if (clean.length < 2) { toast('Введи хотя бы 2 символа.'); return; }
-    state.query = clean;
-    state.searchKind = kind;
-    if (!append) {
-      state.nextPageToken = null;
-      if (kind === 'shorts') {
-        $('shortsGrid').innerHTML = '<div class="empty-state"><b>Ищем короткие видео…</b><span>Используется фильтр короткой длительности YouTube.</span></div>';
-        $('shortsMoreButton').classList.add('hidden');
-        $('shortsQueryNotice')?.remove();
-        setNav('shorts');
-      } else {
-        $('resultsGrid').innerHTML = '<div class="empty-state"><b>Ищем видео…</b><span>Подключаемся к поиску YouTube.</span></div>';
-        $('resultsSection').classList.remove('hidden');
-        $('emptyState').classList.add('hidden');
-        $('resultsTitle').textContent = `Поиск: ${clean}`;
-        $('resultCount').textContent = '';
-        setNav('search');
-      }
+  // ---------------------------------------------------------------- Renderers
+  function durationBadge(v) {
+    if (v.liveBroadcastContent === 'live') return '<span class="duration live">В ЭФИРЕ</span>';
+    const d = isoDuration(v.duration);
+    return d ? `<span class="duration">${d}</span>` : '';
+  }
+  function metaLines(v, { channel = true } = {}) {
+    const parts = [viewsText(v.viewCount), timeAgo(v.publishedAt)].filter(Boolean).join(' · ');
+    return `${channel ? `<span class="line">${esc(decodeEntities(v.channelTitle || ''))}</span>` : ''}${parts ? `<span class="line">${parts}</span>` : ''}`;
+  }
+  function cardHtml(v) {
+    return `<article class="card" data-vid="${esc(v.videoId)}" tabindex="0">
+      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}</div>
+      <div class="card-body">
+        ${avatarHtml(v.channelId, v.channelTitle)}
+        <div class="card-copy"><h3 class="card-title" title="${esc(decodeEntities(v.title))}">${esc(decodeEntities(v.title))}</h3><div class="card-meta">${metaLines(v)}</div></div>
+        <button class="icon-btn card-menu-btn" data-menu="${esc(v.videoId)}" aria-label="Действия">${icon('more')}</button>
+      </div></article>`;
+  }
+  function rowHtml(v) {
+    return `<article class="row" data-vid="${esc(v.videoId)}" tabindex="0">
+      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}</div>
+      <div class="card-copy">
+        <h3 class="card-title">${esc(decodeEntities(v.title))}</h3>
+        <div class="card-meta">${[viewsText(v.viewCount), timeAgo(v.publishedAt)].filter(Boolean).join(' · ')}</div>
+        <div class="row-channel">${avatarHtml(v.channelId, v.channelTitle)}<span>${esc(decodeEntities(v.channelTitle || ''))}</span></div>
+        <div class="row-desc">${esc(decodeEntities(v.description || ''))}</div>
+      </div>
+      <button class="icon-btn card-menu-btn" data-menu="${esc(v.videoId)}" aria-label="Действия">${icon('more')}</button>
+    </article>`;
+  }
+  function recoHtml(v) {
+    return `<article class="reco-item" data-vid="${esc(v.videoId)}" tabindex="0">
+      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}</div>
+      <div class="card-copy" style="padding-right:28px"><h3 class="card-title">${esc(decodeEntities(v.title))}</h3><div class="card-meta">${metaLines(v)}</div></div>
+      <button class="icon-btn card-menu-btn" data-menu="${esc(v.videoId)}" aria-label="Действия">${icon('more')}</button>
+    </article>`;
+  }
+  const skeletonCards = (n) => Array.from({ length: n }, () => `<div class="card"><div class="sk sk-thumb"></div><div class="card-body"><div class="sk sk-circle"></div><div class="card-copy"><div class="sk sk-line w90"></div><div class="sk sk-line w60"></div></div></div></div>`).join('');
+  const skeletonRows = (n) => Array.from({ length: n }, () => `<div class="row"><div class="sk sk-thumb" style="width:min(360px,100%)"></div><div class="card-copy" style="flex:1"><div class="sk sk-line w90"></div><div class="sk sk-line w60"></div></div></div>`).join('');
+  const emptyHtml = (ic, title, text = '', action = '') => `<div class="empty">${icon(ic)}<b>${esc(title)}</b>${text ? `<span>${esc(text)}</span>` : ''}${action}</div>`;
+
+  // Registry: data-vid → video object (for clicks, menus)
+  const registry = new Map();
+  function register(items) { items.forEach((v) => v?.videoId && registry.set(v.videoId, { ...(registry.get(v.videoId) || {}), ...v })); }
+
+  // Delegated click handling for any video tile
+  document.addEventListener('click', (e) => {
+    const menuBtn = e.target.closest('[data-menu]');
+    if (menuBtn) { e.preventDefault(); e.stopPropagation(); openCardMenu(menuBtn.dataset.menu, menuBtn); return; }
+    const tile = e.target.closest('[data-vid]');
+    if (tile && !e.target.closest('a')) {
+      const v = registry.get(tile.dataset.vid);
+      if (v) openVideo(v);
     }
-    const target = kind === 'shorts' ? $('shortsGrid') : $('resultsGrid');
-    const moreButton = kind === 'shorts' ? $('shortsMoreButton') : $('loadMoreButton');
-    moreButton.disabled = true;
-    moreButton.textContent = 'Загрузка…';
-    try {
-      const page = append && state.nextPageToken ? `&pageToken=${encodeURIComponent(state.nextPageToken)}` : '';
-      const data = await api(`/api/search?q=${encodeURIComponent(clean)}&kind=${kind}${page}`);
-      if (!append) target.innerHTML = '';
-      const oldCount = target.querySelectorAll('.video-card').length;
-      if (data.items?.length) {
-        const holder = document.createElement('div');
-        renderCards(data.items, holder, 'Видео не найдены. Попробуй другой запрос.');
-        while (holder.firstChild) target.appendChild(holder.firstChild);
-      } else if (!append) {
-        renderCards([], target, 'Видео не найдены. Попробуй другой запрос.');
-      }
-      state.nextPageToken = data.nextPageToken || null;
-      moreButton.classList.toggle('hidden', !state.nextPageToken);
-      if (kind === 'videos') $('resultCount').textContent = `${oldCount + (data.items?.length || 0)} видео`;
-      if (data.cached) toast('Показаны сохранённые результаты поиска.');
-      if (data.notice && kind === 'shorts') toast(data.notice);
-    } catch (error) {
-      if (!append) target.innerHTML = `<div class="empty-state"><b>Не получилось выполнить поиск</b><span>${escapeHtml(error.message)}</span></div>`;
-      else toast(error.message);
-    } finally {
-      moreButton.disabled = false;
-      moreButton.textContent = 'Показать ещё';
-    }
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && e.target.matches?.('[data-vid]')) e.target.click();
+  });
+
+  function openVideo(v) {
+    register([v]);
+    if (v.kind === 'shorts' && state.route?.name !== 'shorts') { location.hash = `#/shorts/${v.videoId}`; return; }
+    location.hash = `#/watch?v=${encodeURIComponent(v.videoId)}`;
   }
 
-  $('searchForm').addEventListener('submit', (event) => {
-    event.preventDefault();
-    runSearch($('searchInput').value);
+  // ---------------------------------------------------------------- Card menu
+  function menuItems(v) {
+    const later = state.laterIds.has(v.videoId), fav = state.favoriteIds.has(v.videoId);
+    return [
+      ['later', 'clock', later ? 'Убрать из «Смотреть позже»' : 'Смотреть позже'],
+      ['fav', 'star', fav ? 'Убрать из избранного' : 'Добавить в избранное'],
+      ['share', 'share', 'Поделиться'],
+      ['yt', 'external', 'Открыть на YouTube'],
+    ];
+  }
+  function openCardMenu(videoId, anchor) {
+    const v = registry.get(videoId);
+    if (!v) return;
+    const html = menuItems(v).map(([act, ic, label]) => `<button class="menu-item" data-act="${act}">${icon(ic)}${esc(label)}</button>`).join('');
+    const run = async (act) => {
+      closeCardMenu(); closeSheet();
+      if (act === 'later') await toggleLater(v);
+      if (act === 'fav') await toggleFavorite(v);
+      if (act === 'share') shareVideo(v);
+      if (act === 'yt') window.open(ytWatchUrl(v.videoId), '_blank', 'noopener');
+    };
+    if (mqMobile.matches) {
+      openSheet(decodeEntities(v.title), html);
+      qsa('[data-act]', $('sheetBody')).forEach((b) => b.addEventListener('click', () => run(b.dataset.act)));
+      return;
+    }
+    const menu = $('cardMenu');
+    menu.innerHTML = html;
+    menu.classList.remove('hidden');
+    const r = anchor.getBoundingClientRect();
+    const w = menu.offsetWidth, h = menu.offsetHeight;
+    menu.style.left = `${Math.max(8, Math.min(r.right - w, innerWidth - w - 8))}px`;
+    menu.style.top = `${r.bottom + h + 8 > innerHeight ? Math.max(8, r.top - h - 4) : r.bottom + 4}px`;
+    qsa('[data-act]', menu).forEach((b) => b.addEventListener('click', () => run(b.dataset.act)));
+  }
+  function closeCardMenu() { $('cardMenu').classList.add('hidden'); }
+
+  // ---------------------------------------------------------------- Library actions
+  async function toggleFavorite(v) {
+    try {
+      if (state.favoriteIds.has(v.videoId)) {
+        await api(`/api/favorites/${encodeURIComponent(v.videoId)}`, { method: 'DELETE' });
+        state.favoriteIds.delete(v.videoId); toast('Удалено из избранного');
+      } else {
+        await api('/api/favorites', { method: 'POST', body: JSON.stringify(toPayload(v)) });
+        state.favoriteIds.add(v.videoId); toast('Добавлено в избранное');
+      }
+      syncWatchButtons(); syncShortsRail();
+      if (state.route?.name === 'feed' && state.feed.kind === 'favorites') renderFeed('favorites');
+    } catch (err) { toast(err.message); }
+  }
+  async function toggleLater(v) {
+    try {
+      if (state.laterIds.has(v.videoId)) {
+        await api(`/api/watch-later/${encodeURIComponent(v.videoId)}`, { method: 'DELETE' });
+        state.laterIds.delete(v.videoId); toast('Удалено из «Смотреть позже»');
+      } else {
+        await api('/api/watch-later', { method: 'POST', body: JSON.stringify(toPayload(v)) });
+        state.laterIds.add(v.videoId); toast('Сохранено в «Смотреть позже»');
+      }
+      syncWatchButtons();
+      if (state.route?.name === 'feed' && state.feed.kind === 'watch-later') renderFeed('watch-later');
+    } catch (err) { toast(err.message); }
+  }
+  async function shareVideo(v) {
+    const url = v.kind === 'shorts' ? `https://www.youtube.com/shorts/${v.videoId}` : ytWatchUrl(v.videoId);
+    const title = decodeEntities(v.title || 'Видео');
+    if (inTelegram && tg.openTelegramLink) {
+      try { tg.openTelegramLink(`https://t.me/share/url?url=${encodeURIComponent(url)}&text=${encodeURIComponent(title)}`); return; } catch (_) {}
+    }
+    if (navigator.share) { try { await navigator.share({ title, url }); return; } catch (e) { if (e.name === 'AbortError') return; } }
+    try { await navigator.clipboard.writeText(url); toast('Ссылка скопирована'); }
+    catch (_) { window.prompt('Скопируй ссылку', url); }
+  }
+
+  // ---------------------------------------------------------------- Bottom sheet
+  function openSheet(title, html, { side = false } = {}) {
+    $('sheetTitle').textContent = title;
+    $('sheetBody').innerHTML = html;
+    $('sheetWrap').classList.toggle('side', side);
+    $('sheetWrap').classList.remove('hidden');
+    $('sheetWrap').setAttribute('aria-hidden', 'false');
+  }
+  function closeSheet() { $('sheetWrap').classList.add('hidden'); $('sheetWrap').setAttribute('aria-hidden', 'true'); }
+  $('sheetClose').addEventListener('click', closeSheet);
+  $('sheetWrap').addEventListener('click', (e) => { if (e.target === $('sheetWrap')) closeSheet(); });
+
+  // ---------------------------------------------------------------- Theme
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme;
+    try { localStorage.setItem('videohub-theme', theme); } catch (_) {}
+    const bg = theme === 'light' ? '#ffffff' : '#0f0f11';
+    document.querySelector('meta[name="theme-color"]').setAttribute('content', bg);
+    $('menuThemeLabel').textContent = `Тема: ${theme === 'light' ? 'светлая' : 'тёмная'}`;
+    if (tg) { try { tg.setHeaderColor(bg); tg.setBackgroundColor(bg); tg.setBottomBarColor?.(bg); } catch (_) {} }
+  }
+  const toggleTheme = () => applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
+  $('themeToggle').addEventListener('click', toggleTheme);
+  $('menuTheme').addEventListener('click', toggleTheme);
+  if (!localStorage.getItem('videohub-theme') && tg?.colorScheme) applyTheme(tg.colorScheme);
+  else applyTheme(document.documentElement.dataset.theme || 'dark');
+
+  // ---------------------------------------------------------------- Popovers
+  function togglePopover(id, force) {
+    ['notifPopover', 'accountPopover'].forEach((p) => { if (p !== id) $(p).classList.add('hidden'); });
+    const node = $(id); const show = force ?? node.classList.contains('hidden');
+    node.classList.toggle('hidden', !show);
+  }
+  $('notifButton').addEventListener('click', (e) => { e.stopPropagation(); renderNotifications(); togglePopover('notifPopover'); $('notifDot').classList.add('hidden'); });
+  $('avatarButton').addEventListener('click', (e) => { e.stopPropagation(); togglePopover('accountPopover'); });
+  document.addEventListener('click', (e) => {
+    if (!e.target.closest('.popover') && !e.target.closest('#notifButton') && !e.target.closest('#avatarButton')) {
+      $('notifPopover').classList.add('hidden'); $('accountPopover').classList.add('hidden');
+    }
+    if (!e.target.closest('#cardMenu') && !e.target.closest('[data-menu]')) closeCardMenu();
   });
-  document.querySelectorAll('.category-card').forEach((button) => button.addEventListener('click', () => {
-    $('searchInput').value = button.dataset.query;
-    runSearch(button.dataset.query);
+  qsa('#accountPopover a').forEach((a) => a.addEventListener('click', () => $('accountPopover').classList.add('hidden')));
+  window.addEventListener('scroll', closeCardMenu, { passive: true });
+
+  function renderNotifications() {
+    const list = [];
+    if (state.status) {
+      list.push({ ic: 'search', title: state.status.ready ? 'Поиск YouTube подключён' : 'Поиск не настроен', text: state.status.ready ? `Лимит приложения: ${state.status.searchLimit} поисковых запросов за 24 часа` : state.status.message });
+    }
+    if (!state.account) list.push({ ic: 'user', title: 'Войди в VideoHub', text: 'Синхронизируй историю, избранное и заметки между устройствами', href: '#/account' });
+    else if (!state.googleConnected) list.push({ ic: 'subs', title: 'Подключи Google / YouTube', text: 'Чтобы видеть подписки, плейлисты и понравившиеся видео', href: '#/account' });
+    $('notifList').innerHTML = list.length ? list.map((n) => `<${n.href ? `a href="${n.href}"` : 'div'} class="notif">${icon(n.ic)}<div><b>${esc(n.title)}</b><small>${esc(n.text)}</small></div></${n.href ? 'a' : 'div'}>`).join('')
+      : '<div class="notif-empty">Новых уведомлений нет</div>';
+    qsa('#notifList a').forEach((a) => a.addEventListener('click', () => $('notifPopover').classList.add('hidden')));
+  }
+
+  // ---------------------------------------------------------------- Sidebar behaviour
+  function sidebarMode() {
+    document.body.classList.toggle('side-auto-mini', mqTablet.matches);
+    document.body.classList.toggle('side-mini', !mqTablet.matches && !mqMobile.matches && localStorage.getItem('videohub-side') === 'mini');
+  }
+  function closeDrawer() { document.body.classList.remove('side-drawer'); $('scrim').classList.add('hidden'); }
+  $('sidebarToggle').addEventListener('click', () => {
+    const drawerMode = mqMobile.matches || mqTablet.matches || document.body.classList.contains('route-watch');
+    if (drawerMode) {
+      const open = !document.body.classList.contains('side-drawer');
+      document.body.classList.toggle('side-drawer', open);
+      $('scrim').classList.toggle('hidden', !open);
+    } else {
+      localStorage.setItem('videohub-side', localStorage.getItem('videohub-side') === 'mini' ? 'full' : 'mini');
+      sidebarMode();
+    }
+  });
+  $('scrim').addEventListener('click', closeDrawer);
+  qsa('.sidebar a').forEach((a) => a.addEventListener('click', closeDrawer));
+  mqTablet.addEventListener('change', sidebarMode); mqMobile.addEventListener('change', sidebarMode);
+  sidebarMode();
+
+  // ---------------------------------------------------------------- Search bar
+  const searchInput = $('searchInput');
+  searchInput.addEventListener('input', () => $('searchClear').classList.toggle('hidden', !searchInput.value));
+  $('searchClear').addEventListener('click', () => { searchInput.value = ''; $('searchClear').classList.add('hidden'); searchInput.focus(); });
+  $('searchForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = searchInput.value.trim();
+    if (q.length < 2) { toast('Введи хотя бы 2 символа'); return; }
+    searchInput.blur();
+    document.body.classList.remove('search-active');
+    location.hash = `#/results?q=${encodeURIComponent(q)}`;
+  });
+  $('searchOpen').addEventListener('click', () => { document.body.classList.add('search-active'); setTimeout(() => searchInput.focus(), 30); });
+  $('searchBack').addEventListener('click', () => document.body.classList.remove('search-active'));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === '/' && !e.target.closest('input, textarea')) { e.preventDefault(); if (mqMobile.matches) document.body.classList.add('search-active'); searchInput.focus(); }
+    if (e.key === 'Escape') { closeSheet(); closeCardMenu(); closeDrawer(); stopVoice(); document.body.classList.remove('search-active'); }
+  });
+
+  // Voice search (Web Speech API, where the browser supports it)
+  let recognition = null;
+  function stopVoice() { try { recognition?.abort(); } catch (_) {} $('voiceOverlay').classList.add('hidden'); }
+  $('micButton').addEventListener('click', () => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { toast('Голосовой поиск не поддерживается этим браузером'); return; }
+    recognition = new SR();
+    recognition.lang = 'ru-RU'; recognition.interimResults = true; recognition.maxAlternatives = 1;
+    $('voiceText').textContent = 'Говорите…';
+    $('voiceOverlay').classList.remove('hidden');
+    let finalText = '';
+    recognition.onresult = (ev) => {
+      const text = Array.from(ev.results).map((r) => r[0].transcript).join('');
+      $('voiceText').textContent = text;
+      if (ev.results[ev.results.length - 1].isFinal) finalText = text;
+    };
+    recognition.onerror = (ev) => { $('voiceText').textContent = ev.error === 'not-allowed' ? 'Нет доступа к микрофону' : 'Не удалось распознать речь'; setTimeout(stopVoice, 1400); };
+    recognition.onend = () => {
+      if (finalText.trim().length >= 2) {
+        searchInput.value = finalText.trim(); $('voiceOverlay').classList.add('hidden');
+        location.hash = `#/results?q=${encodeURIComponent(finalText.trim())}`;
+      } else if (!$('voiceOverlay').classList.contains('hidden')) setTimeout(stopVoice, 900);
+    };
+    try { recognition.start(); } catch (_) { stopVoice(); }
+  });
+  $('voiceClose').addEventListener('click', stopVoice);
+
+  // ---------------------------------------------------------------- Infinite scroll
+  function observeSentinel(id, cb) {
+    const io = new IntersectionObserver((entries) => { if (entries.some((e) => e.isIntersecting)) cb(); }, { rootMargin: '800px' });
+    io.observe($(id));
+  }
+
+  // ---------------------------------------------------------------- Home
+  qsa('#chips .chip').forEach((chip) => chip.addEventListener('click', () => {
+    qsa('#chips .chip').forEach((c) => c.classList.toggle('active', c === chip));
+    chip.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
+    loadHome(chip.dataset.cat, chip.dataset.q || '');
   }));
-  $('loadMoreButton').addEventListener('click', () => runSearch(state.query, true, 'videos'));
-  $('shortsSearchForm').addEventListener('submit', (event) => {
-    event.preventDefault();
-    state.shortsQuery = $('shortsSearchInput').value || '#Shorts';
-    runSearch(state.shortsQuery, false, 'shorts');
-  });
-  $('shortsMoreButton').addEventListener('click', () => runSearch(state.query, true, 'shorts'));
 
-  async function openPlayer(video) {
-    state.currentVideo = video;
-    $('playerTitle').textContent = video.title || 'Видео';
-    $('playerChannel').textContent = video.channelTitle || 'YouTube';
-    $('youtubeLink').href = `https://www.youtube.com/watch?v=${encodeURIComponent(video.videoId)}`;
-    $('playerFrame').innerHTML = '';
-    $('playerFrame').classList.toggle('shorts-frame', video.kind === 'shorts');
-    const iframe = document.createElement('iframe');
-    const origin = encodeURIComponent(window.location.origin);
-    iframe.src = `https://www.youtube.com/embed/${encodeURIComponent(video.videoId)}?enablejsapi=1&playsinline=1&origin=${origin}`;
-    iframe.title = video.title || 'YouTube video player';
-    iframe.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
-    iframe.allowFullscreen = true;
-    iframe.referrerPolicy = 'strict-origin-when-cross-origin';
-    $('playerFrame').appendChild(iframe);
-    updateFavoriteButton();
-    $('videoNote').value = '';
-    $('playerOverlay').classList.remove('hidden');
+  async function loadHome(cat = '', fallbackQ = '', append = false) {
+    const h = state.home;
+    if (h.loading) return;
+    if (!append) {
+      Object.assign(h, { cat, q: fallbackQ, token: null, mode: 'trending', items: [] });
+      $('homeGrid').innerHTML = skeletonCards(12);
+      $('homeNote').classList.add('hidden');
+      window.scrollTo({ top: 0 });
+    } else if (!h.token) return;
+    h.loading = true;
+    const reqCat = h.cat;
     try {
-      await api('/api/history', { method: 'POST', body: JSON.stringify(video) });
-      const savedNote = await api(`/api/notes/${encodeURIComponent(video.videoId)}`);
-      $('videoNote').value = savedNote.note || '';
-    } catch (_) {}
-  }
-
-  function closePlayer() {
-    $('playerOverlay').classList.add('hidden');
-    $('playerFrame').innerHTML = '';
-    $('playerFrame').classList.remove('shorts-frame');
-    state.currentVideo = null;
-  }
-  $('closePlayer').addEventListener('click', closePlayer);
-  $('playerOverlay').addEventListener('click', (event) => { if (event.target === $('playerOverlay')) closePlayer(); });
-  document.addEventListener('keydown', (event) => { if (event.key === 'Escape') closePlayer(); });
-
-  function updateFavoriteButton() {
-    const video = state.currentVideo;
-    if (!video) return;
-    $('favoriteButton').textContent = state.favoriteIds.has(video.videoId) ? '★ В избранном' : '☆ В избранное';
-  }
-
-  $('saveNoteButton').addEventListener('click', async () => {
-    const video = state.currentVideo;
-    if (!video) return;
-    try {
-      await api(`/api/notes/${encodeURIComponent(video.videoId)}`, { method: 'PUT', body: JSON.stringify({ note: $('videoNote').value }) });
-      toast('Заметка сохранена.');
-    } catch (error) { toast(error.message); }
-  });
-
-  $('favoriteButton').addEventListener('click', async () => {
-    const video = state.currentVideo;
-    if (!video) return;
-    try {
-      if (state.favoriteIds.has(video.videoId)) {
-        await api(`/api/favorites/${encodeURIComponent(video.videoId)}`, { method: 'DELETE' });
-        state.favoriteIds.delete(video.videoId);
-        toast('Удалено из избранного.');
-      } else {
-        await api('/api/favorites', { method: 'POST', body: JSON.stringify(video) });
-        state.favoriteIds.add(video.videoId);
-        toast('Добавлено в избранное.');
+      let data;
+      if (h.mode === 'trending') {
+        data = await api(`/api/trending?${h.cat ? `category=${h.cat}&` : ''}${append ? `pageToken=${encodeURIComponent(h.token)}` : ''}`);
+        if (!append && data.unavailable && h.q) {
+          h.mode = 'search';
+          $('homeNote').textContent = 'Подборка популярного для этой категории недоступна в регионе — показываем результаты поиска.';
+          $('homeNote').classList.remove('hidden');
+        }
       }
-      updateFavoriteButton();
-    } catch (error) { toast(error.message); }
+      if (h.mode === 'search') {
+        data = await api(`/api/search?q=${encodeURIComponent(h.q)}&kind=videos${append ? `&pageToken=${encodeURIComponent(h.token)}` : ''}`);
+        data.items = await enrichVideos(data.items || []);
+      }
+      if (reqCat !== h.cat) return;
+      const items = data.items || [];
+      register(items);
+      h.items = append ? h.items.concat(items) : items;
+      state.lastFeed = h.items;
+      if (!append) $('homeGrid').innerHTML = '';
+      if (!h.items.length) {
+        $('homeGrid').innerHTML = emptyHtml('home', 'Здесь пока пусто', 'Попробуй другую категорию или воспользуйся поиском.');
+      } else $('homeGrid').insertAdjacentHTML('beforeend', items.map(cardHtml).join(''));
+      h.token = data.nextPageToken || null;
+      loadChannels(items.map((v) => v.channelId));
+    } catch (err) {
+      if (!append) $('homeGrid').innerHTML = emptyHtml('home', 'Не удалось загрузить видео', err.message, '<button class="btn btn-tonal" onclick="location.reload()">Повторить</button>');
+      else toast(err.message);
+    } finally { h.loading = false; }
+  }
+  observeSentinel('homeSentinel', () => { if (state.route?.name === 'home' && state.home.items.length) loadHome(state.home.cat, state.home.q, true); });
+
+  // ---------------------------------------------------------------- Search results
+  async function runSearch(q, append = false) {
+    const r = state.results;
+    if (r.loading) return;
+    if (!append) {
+      Object.assign(r, { q, token: null, items: [] });
+      $('resultsTitle').textContent = `Результаты: «${q}»`;
+      $('resultCount').textContent = '';
+      $('resultsList').innerHTML = skeletonRows(6);
+      searchInput.value = q; $('searchClear').classList.remove('hidden');
+    } else if (!r.token) return;
+    r.loading = true;
+    try {
+      const data = await api(`/api/search?q=${encodeURIComponent(q)}&kind=videos${append ? `&pageToken=${encodeURIComponent(r.token)}` : ''}`);
+      if (q !== r.q) return;
+      const items = await enrichVideos(data.items || []);
+      register(items);
+      r.items = append ? r.items.concat(items) : items;
+      state.lastFeed = r.items;
+      if (!append) $('resultsList').innerHTML = '';
+      if (!r.items.length) $('resultsList').innerHTML = emptyHtml('search', 'Ничего не найдено', 'Попробуй другие ключевые слова.');
+      else $('resultsList').insertAdjacentHTML('beforeend', items.map(rowHtml).join(''));
+      r.token = data.nextPageToken || null;
+      $('resultCount').textContent = r.items.length ? `${r.items.length} ${plural(r.items.length, 'видео', 'видео', 'видео')}${data.cached ? ' · из кэша' : ''}` : '';
+      loadChannels(items.map((v) => v.channelId));
+      if (typeof data.remainingAppSearches === 'number' && data.remainingAppSearches <= 10) toast(`Осталось поисковых запросов на сутки: ${data.remainingAppSearches}`);
+    } catch (err) {
+      if (!append) $('resultsList').innerHTML = emptyHtml('search', 'Не получилось выполнить поиск', err.message);
+      else toast(err.message);
+    } finally { r.loading = false; }
+  }
+  observeSentinel('resultsSentinel', () => { if (state.route?.name === 'results' && state.results.items.length) runSearch(state.results.q, true); });
+
+  // ---------------------------------------------------------------- YouTube IFrame Player API
+  let ytReady = null;
+  function loadYT() {
+    if (ytReady) return ytReady;
+    ytReady = new Promise((resolve, reject) => {
+      if (window.YT?.Player) { resolve(window.YT); return; }
+      const prev = window.onYouTubeIframeAPIReady;
+      window.onYouTubeIframeAPIReady = () => { prev?.(); resolve(window.YT); };
+      const s = document.createElement('script');
+      s.src = 'https://www.youtube.com/iframe_api'; s.async = true;
+      s.onerror = () => { ytReady = null; reject(new Error('YouTube IFrame API недоступен')); };
+      document.head.appendChild(s);
+    });
+    return ytReady;
+  }
+  const playerVars = { playsinline: 1, rel: 0, origin: location.origin, hl: 'ru' };
+  let mainPlayer = null;
+  async function playMain(videoId) {
+    try {
+      const YT = await loadYT();
+      if (mainPlayer?.loadVideoById && document.getElementById('ytPlayer')?.tagName === 'IFRAME') {
+        mainPlayer.loadVideoById(videoId);
+        return;
+      }
+      mainPlayer = new YT.Player('ytPlayer', {
+        videoId, host: 'https://www.youtube.com', playerVars: { ...playerVars, autoplay: 1 },
+        events: { onError: (e) => { if ([101, 150, 100].includes(e.data)) toast('Автор запретил встраивание этого видео — открой его на YouTube.'); } },
+      });
+    } catch (_) {
+      // Fallback: plain embed (same official player)
+      const box = document.querySelector('#view-watch .player-ratio');
+      box.innerHTML = `<iframe id="ytPlayer" src="https://www.youtube.com/embed/${encodeURIComponent(videoId)}?enablejsapi=1&playsinline=1&autoplay=1&origin=${encodeURIComponent(location.origin)}" title="YouTube video player" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen referrerpolicy="strict-origin-when-cross-origin"></iframe>`;
+      mainPlayer = null;
+    }
+  }
+  function stopMain() { try { mainPlayer?.pauseVideo?.(); } catch (_) {} }
+
+  // ---------------------------------------------------------------- Watch page
+  async function openWatch(videoId) {
+    let v = registry.get(videoId) || videoCache.get(videoId) || { videoId };
+    state.watch.video = v;
+    $('watchTitle').textContent = decodeEntities(v.title || '');
+    $('descMeta').textContent = ''; $('descText').textContent = '';
+    $('descBox').classList.remove('open'); $('descToggle').textContent = 'ещё';
+    $('commentsList').innerHTML = '<div class="spinner"></div>';
+    $('noteCard').open = false; $('videoNote').value = ''; $('noteState').textContent = '';
+    window.scrollTo({ top: 0 });
+    playMain(videoId);
+
+    if (v.viewCount === undefined) {
+      try { [v] = await enrichVideos([v]); } catch (_) {}
+      if (!v.title && videoCache.get(videoId)) v = { ...videoCache.get(videoId), ...v };
+    }
+    if (state.watch.video?.videoId !== videoId) return;
+    v = { ...v, kind: v.kind || 'videos' };
+    state.watch.video = v; register([v]);
+    paintWatch(v);
+    loadChannels([v.channelId]).then(() => paintOwner(v));
+
+    // History is recorded only once the real metadata is known
+    if (v.title) api('/api/history', { method: 'POST', body: JSON.stringify(toPayload(v)) }).catch(() => {});
+    api(`/api/notes/${encodeURIComponent(videoId)}`).then((d) => {
+      if (state.watch.video?.videoId !== videoId) return;
+      $('videoNote').value = d.note || '';
+      $('noteState').textContent = d.note ? 'есть заметка' : '';
+      if (d.note) $('noteCard').open = true;
+    }).catch(() => {});
+    state.watch.commentsToken = null;
+    loadComments(videoId);
+    loadReco(v);
+  }
+  function paintWatch(v) {
+    $('watchTitle').textContent = decodeEntities(v.title || 'Видео');
+    document.title = `${decodeEntities(v.title || 'Видео')} — VideoHub`;
+    const views = v.viewCount !== undefined && v.viewCount !== null ? `${Number(v.viewCount).toLocaleString('ru-RU')} ${plural(Number(v.viewCount), 'просмотр', 'просмотра', 'просмотров')}` : '';
+    $('descMeta').textContent = [views, fullDate(v.publishedAt)].filter(Boolean).join('  ·  ');
+    $('descText').innerHTML = linkify(v.description || 'Описание отсутствует.');
+    $('likeCount').textContent = v.likeCount ? compact(v.likeCount) : 'Нравится';
+    const yt = ytWatchUrl(v.videoId);
+    $('likeBtn').href = yt; $('dislikeBtn').href = yt; $('ytOpenBtn').href = yt;
+    paintOwner(v);
+    syncWatchButtons();
+  }
+  function paintOwner(v) {
+    const c = channelCache.get(v.channelId);
+    $('ownerAvatar').outerHTML = `<a class="avatar avatar-md ${c?.thumbnail ? '' : 'lettered'}" id="ownerAvatar" href="${ytChannelUrl(v.channelId)}" target="_blank" rel="noopener">${c?.thumbnail ? `<img src="${esc(c.thumbnail)}" alt="" referrerpolicy="no-referrer">` : esc((decodeEntities(v.channelTitle || '?')[0] || '?'))}</a>`;
+    $('ownerName').textContent = decodeEntities(v.channelTitle || '');
+    $('ownerName').href = ytChannelUrl(v.channelId);
+    $('ownerSubs').textContent = c?.subscriberCount ? `${compact(c.subscriberCount)} ${plural(Number(c.subscriberCount) < 1000 ? Number(c.subscriberCount) : 5, 'подписчик', 'подписчика', 'подписчиков')}` : '';
+    $('subscribeBtn').href = v.channelId ? `${ytChannelUrl(v.channelId)}?sub_confirmation=1` : ytWatchUrl(v.videoId);
+    const subscribed = state.subs?.some((s) => s.channelId === v.channelId);
+    $('subscribeBtn').textContent = subscribed ? 'Вы подписаны' : 'Подписаться';
+    $('subscribeBtn').classList.toggle('btn-tonal', !!subscribed);
+    $('subscribeBtn').classList.toggle('btn-primary', !subscribed);
+  }
+  function syncWatchButtons() {
+    const v = state.watch.video; if (!v) return;
+    const fav = state.favoriteIds.has(v.videoId), later = state.laterIds.has(v.videoId);
+    $('saveBtn').classList.toggle('on', fav); $('saveLabel').textContent = fav ? 'В избранном' : 'В избранное';
+    $('laterBtn').classList.toggle('on', later); $('laterLabel').textContent = later ? 'В списке' : 'Смотреть позже';
+  }
+  $('saveBtn').addEventListener('click', () => state.watch.video && toggleFavorite(state.watch.video));
+  $('laterBtn').addEventListener('click', () => state.watch.video && toggleLater(state.watch.video));
+  $('shareBtn').addEventListener('click', () => state.watch.video && shareVideo(state.watch.video));
+  [$('likeBtn'), $('dislikeBtn')].forEach((b) => b.addEventListener('click', () => toast('Оценка ставится на YouTube — открываем видео там')));
+  $('descBox').addEventListener('click', (e) => {
+    if (e.target.closest('a')) return;
+    const box = $('descBox');
+    if (e.target === $('descToggle') && box.classList.contains('open')) { box.classList.remove('open'); $('descToggle').textContent = 'ещё'; return; }
+    box.classList.add('open'); $('descToggle').textContent = 'Свернуть';
+  });
+  $('saveNoteButton').addEventListener('click', async () => {
+    const v = state.watch.video; if (!v) return;
+    try {
+      await api(`/api/notes/${encodeURIComponent(v.videoId)}`, { method: 'PUT', body: JSON.stringify({ note: $('videoNote').value }) });
+      $('noteState').textContent = $('videoNote').value.trim() ? 'сохранено' : '';
+      toast('Заметка сохранена');
+    } catch (err) { toast(err.message); }
   });
 
-  async function loadLibrary(kind) {
-    state.library = kind;
-    document.querySelectorAll('.library-tab[data-library]').forEach((button) => button.classList.toggle('active', button.dataset.library === kind));
-    try {
-      const data = await api(kind === 'favorites' ? '/api/favorites' : '/api/history');
-      if (kind === 'favorites') state.favoriteIds = new Set((data.items || []).map((item) => item.videoId));
-      renderCards(data.items || [], $('libraryGrid'), kind === 'favorites' ? 'Здесь пока пусто. Сохраняй понравившиеся видео.' : 'История просмотров пока пустая.');
-    } catch (error) { renderCards([], $('libraryGrid'), error.message); }
+  function commentHtml(c) {
+    return `<div class="comment">
+      <a class="avatar" href="${esc(c.authorChannelUrl || '#')}" target="_blank" rel="noopener">${c.authorAvatar ? `<img src="${esc(c.authorAvatar)}" alt="" loading="lazy" referrerpolicy="no-referrer">` : esc((c.author || '?').replace('@', '')[0] || '?')}</a>
+      <div><div class="comment-head"><b>${esc(c.author)}</b><span>${timeAgo(c.publishedAt)}</span></div>
+      <div class="comment-text">${linkify(c.text)}</div>
+      <div class="comment-foot"><span>${icon('like')}${c.likeCount ? compact(c.likeCount) : ''}</span>${c.replyCount ? `<span>${c.replyCount} ${plural(c.replyCount, 'ответ', 'ответа', 'ответов')}</span>` : ''}</div></div></div>`;
   }
-  document.querySelectorAll('.library-tab[data-library]').forEach((button) => button.addEventListener('click', () => loadLibrary(button.dataset.library)));
+  async function fetchComments(videoId, token, order) {
+    return api(`/api/comments/${encodeURIComponent(videoId)}?order=${order}${token ? `&pageToken=${encodeURIComponent(token)}` : ''}`);
+  }
+  async function loadComments(videoId, append = false) {
+    const w = state.watch;
+    try {
+      const data = await fetchComments(videoId, append ? w.commentsToken : null, w.commentsOrder);
+      if (w.video?.videoId !== videoId) return;
+      const count = w.video.commentCount ? Number(w.video.commentCount).toLocaleString('ru-RU') : '';
+      $('commentsTitle').textContent = count ? `${count} ${plural(Number(w.video.commentCount), 'комментарий', 'комментария', 'комментариев')}` : 'Комментарии';
+      const html = (data.items || []).map(commentHtml).join('');
+      if (!append) $('commentsList').innerHTML = html || `<p class="muted">${data.disabled ? 'Комментарии к этому видео отключены.' : 'Комментариев пока нет.'}</p>`;
+      else $('commentsList').insertAdjacentHTML('beforeend', html);
+      w.commentsToken = data.nextPageToken || null;
+      $('commentsMore').classList.toggle('hidden', !w.commentsToken);
+    } catch (err) {
+      if (!append) $('commentsList').innerHTML = `<p class="muted">Не удалось загрузить комментарии: ${esc(err.message)}</p>`;
+      $('commentsMore').classList.add('hidden');
+    }
+  }
+  $('commentsMore').addEventListener('click', () => state.watch.video && loadComments(state.watch.video.videoId, true));
+  $('commentsSort').addEventListener('click', () => {
+    const w = state.watch; if (!w.video) return;
+    w.commentsOrder = w.commentsOrder === 'relevance' ? 'time' : 'relevance';
+    $('commentsSortLabel').textContent = w.commentsOrder === 'relevance' ? 'Популярные' : 'Новые';
+    $('commentsList').innerHTML = '<div class="spinner"></div>';
+    loadComments(w.video.videoId);
+  });
 
+  // Recommendations: real items from the current feed context, then trending
+  const recoSources = { feed: [], trending: [], channel: [] };
+  async function loadReco(v) {
+    const exclude = (arr) => arr.filter((x) => x.videoId !== v.videoId && x.kind !== 'shorts');
+    recoSources.feed = exclude(state.lastFeed);
+    recoSources.channel = recoSources.feed.filter((x) => x.channelId && x.channelId === v.channelId);
+    if (recoSources.trending.length < 10) {
+      try {
+        const data = await api('/api/trending');
+        recoSources.trending = data.items || []; register(recoSources.trending);
+      } catch (_) {}
+    }
+    if (state.watch.video?.videoId !== v.videoId) return;
+    const chips = [['all', 'Все'], ...(recoSources.channel.length ? [['channel', `От ${decodeEntities(v.channelTitle)}`]] : []), ['trending', 'Популярное']];
+    $('recoChips').innerHTML = chips.map(([k, l], i) => `<button class="chip ${i === 0 ? 'active' : ''}" data-reco="${k}">${esc(l)}</button>`).join('');
+    qsa('[data-reco]').forEach((b) => b.addEventListener('click', () => {
+      qsa('[data-reco]').forEach((c) => c.classList.toggle('active', c === b));
+      paintReco(v, b.dataset.reco);
+    }));
+    paintReco(v, 'all');
+  }
+  async function paintReco(v, key) {
+    let list = key === 'channel' ? recoSources.channel : key === 'trending' ? recoSources.trending : recoSources.feed.concat(recoSources.trending);
+    const seen = new Set([v.videoId]);
+    list = list.filter((x) => !seen.has(x.videoId) && seen.add(x.videoId)).slice(0, 24);
+    list = await enrichVideos(list);
+    register(list);
+    $('recoList').innerHTML = list.length ? list.map(recoHtml).join('') : '<p class="muted">Рекомендаций пока нет — попробуй поиск.</p>';
+  }
+
+  // ---------------------------------------------------------------- Shorts
+  const feedEl = $('shortsFeed');
+  function shortHtml(v, i) {
+    return `<div class="short" data-idx="${i}">
+      <div class="short-stage" id="short-${i}">
+        <img class="short-poster" src="${esc(`https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hq720.jpg`)}" onerror="this.onerror=null;this.src='${esc(thumbFor(v))}'" alt="" loading="lazy">
+        <button class="short-play" aria-label="Воспроизвести"><span><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7Z"/></svg></span></button>
+        <div class="short-info"><div class="short-channel">${avatarHtml(v.channelId, v.channelTitle)}<span>${esc(decodeEntities(v.channelTitle || ''))}</span></div><p>${esc(decodeEntities(v.title))}</p></div>
+      </div>
+      <div class="short-rail">
+        <a class="rail-btn" href="https://www.youtube.com/shorts/${esc(v.videoId)}" target="_blank" rel="noopener" data-like title="Оценить на YouTube"><span>${icon('like')}</span><span class="like-n">${v.likeCount ? compact(v.likeCount) : 'Нравится'}</span></a>
+        <a class="rail-btn" href="https://www.youtube.com/shorts/${esc(v.videoId)}" target="_blank" rel="noopener" data-like title="Оценить на YouTube"><span>${icon('dislike')}</span><span>Не нравится</span></a>
+        <button class="rail-btn" data-rail="comments"><span>${icon('comment')}</span><span class="cm-n">${v.commentCount ? compact(v.commentCount) : 'Комм.'}</span></button>
+        <button class="rail-btn" data-rail="share"><span>${icon('share')}</span><span>Поделиться</span></button>
+        <button class="rail-btn ${state.favoriteIds.has(v.videoId) ? 'on' : ''}" data-rail="save"><span>${icon('star')}</span><span>Сохранить</span></button>
+      </div></div>`;
+  }
+  async function loadShorts(append = false) {
+    const s = state.shorts;
+    if (s.loading) return;
+    if (append && !s.token) return;
+    s.loading = true;
+    if (!append) feedEl.innerHTML = '<div class="short"><div class="short-stage sk"></div></div>';
+    try {
+      const data = await api(`/api/search?q=${encodeURIComponent(s.query)}&kind=shorts${append ? `&pageToken=${encodeURIComponent(s.token)}` : ''}`);
+      let items = (data.items || []).map((v) => ({ ...v, kind: 'shorts' }));
+      items = await enrichVideos(items);
+      items = items.map((v) => ({ ...v, kind: 'shorts' }));
+      register(items);
+      const start = s.items.length;
+      s.items = append ? s.items.concat(items) : items;
+      if (!append) feedEl.innerHTML = '';
+      if (!s.items.length) { feedEl.innerHTML = emptyHtml('shorts', 'Shorts не найдены', 'Попробуй позже.'); return; }
+      feedEl.insertAdjacentHTML('beforeend', items.map((v, i) => shortHtml(v, start + i)).join(''));
+      qsa('.short', feedEl).slice(start).forEach((n) => shortObserver.observe(n));
+      s.token = data.nextPageToken || null;
+      s.loaded = true;
+      loadChannels(items.map((v) => v.channelId));
+    } catch (err) {
+      if (!append) feedEl.innerHTML = emptyHtml('shorts', 'Не удалось загрузить Shorts', err.message);
+      else toast(err.message);
+    } finally { s.loading = false; }
+  }
+  async function insertShortFirst(videoId) {
+    // Deep link: #/shorts/<id>
+    let v = registry.get(videoId) || { videoId, kind: 'shorts' };
+    if (!v.title) { [v] = await enrichVideos([v]); }
+    v = { ...v, kind: 'shorts' };
+    register([v]);
+    const s = state.shorts;
+    const existing = s.items.findIndex((x) => x.videoId === videoId);
+    if (existing >= 0) { scrollToShort(existing, false); return; }
+    s.items.unshift(v);
+    feedEl.innerHTML = s.items.map(shortHtml).join('');
+    qsa('.short', feedEl).forEach((n) => shortObserver.observe(n));
+    s.active = -1;
+    scrollToShort(0, false);
+  }
+  const shortObserver = new IntersectionObserver((entries) => {
+    entries.forEach((e) => { if (e.isIntersecting && e.intersectionRatio > .6) activateShort(Number(e.target.dataset.idx)); });
+  }, { root: feedEl, threshold: [.6] });
+
+  async function activateShort(i) {
+    const s = state.shorts;
+    if (s.active === i || state.route?.name !== 'shorts') return;
+    deactivateShort();
+    s.active = i;
+    const v = s.items[i];
+    const stage = $(`short-${i}`);
+    if (!v || !stage) return;
+    const holder = document.createElement('div');
+    holder.className = 'short-player'; holder.id = `short-player-${i}`;
+    stage.appendChild(holder);
+    stage.classList.add('playing');
+    try {
+      const YT = await loadYT();
+      if (s.active !== i) return;
+      s.player = new YT.Player(holder.id, {
+        videoId: v.videoId, host: 'https://www.youtube.com',
+        playerVars: { ...playerVars, autoplay: 1, loop: 1, playlist: v.videoId, controls: 1, modestbranding: 1 },
+        events: {
+          onReady: (ev) => { try { ev.target.playVideo(); } catch (_) {} },
+          onError: () => toast('Этот ролик нельзя воспроизвести во встроенном плеере'),
+        },
+      });
+    } catch (_) {
+      holder.outerHTML = `<iframe class="short-player" src="https://www.youtube.com/embed/${encodeURIComponent(v.videoId)}?enablejsapi=1&playsinline=1&autoplay=1&loop=1&playlist=${encodeURIComponent(v.videoId)}&origin=${encodeURIComponent(location.origin)}" allow="autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen></iframe>`;
+    }
+    if (v.title) api('/api/history', { method: 'POST', body: JSON.stringify(toPayload(v, 'shorts')) }).catch(() => {});
+    if (i >= s.items.length - 3) loadShorts(true);
+    if (location.hash !== `#/shorts/${v.videoId}`) history.replaceState(null, '', `#/shorts/${v.videoId}`);
+  }
+  function deactivateShort() {
+    const s = state.shorts;
+    try { s.player?.destroy?.(); } catch (_) {}
+    s.player = null;
+    if (s.active >= 0) {
+      const stage = $(`short-${s.active}`);
+      stage?.classList.remove('playing');
+      stage?.querySelectorAll('.short-player, iframe').forEach((n) => n.remove());
+    }
+    s.active = -1;
+  }
+  function scrollToShort(i, smooth = true) {
+    const node = feedEl.querySelector(`.short[data-idx="${i}"]`);
+    if (node) node.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+  }
+  const currentShortIndex = () => {
+    const top = feedEl.scrollTop; const h = feedEl.clientHeight || 1;
+    return Math.round(top / h);
+  };
+  $('shortsPrev').addEventListener('click', () => scrollToShort(Math.max(0, currentShortIndex() - 1)));
+  $('shortsNext').addEventListener('click', () => scrollToShort(currentShortIndex() + 1));
+  document.addEventListener('keydown', (e) => {
+    if (state.route?.name !== 'shorts' || e.target.closest('input, textarea')) return;
+    if (e.key === 'ArrowDown' || e.key === 'j') { e.preventDefault(); scrollToShort(currentShortIndex() + 1); }
+    if (e.key === 'ArrowUp' || e.key === 'k') { e.preventDefault(); scrollToShort(Math.max(0, currentShortIndex() - 1)); }
+  });
+  feedEl.addEventListener('click', async (e) => {
+    const play = e.target.closest('.short-play');
+    if (play) { const idx = Number(play.closest('.short').dataset.idx); state.shorts.active = -1; activateShort(idx); return; }
+    if (e.target.closest('[data-like]')) { toast('Оценка ставится на YouTube'); return; }
+    const btn = e.target.closest('[data-rail]'); if (!btn) return;
+    const v = state.shorts.items[Number(btn.closest('.short').dataset.idx)]; if (!v) return;
+    if (btn.dataset.rail === 'share') shareVideo(v);
+    if (btn.dataset.rail === 'save') { await toggleFavorite(v); }
+    if (btn.dataset.rail === 'comments') openShortComments(v);
+  });
+  function syncShortsRail() {
+    qsa('.short', feedEl).forEach((n) => {
+      const v = state.shorts.items[Number(n.dataset.idx)];
+      n.querySelector('[data-rail="save"]')?.classList.toggle('on', !!v && state.favoriteIds.has(v.videoId));
+    });
+  }
+  async function openShortComments(v) {
+    openSheet(v.commentCount ? `Комментарии · ${compact(v.commentCount)}` : 'Комментарии', '<div class="spinner"></div>', { side: true });
+    let token = null;
+    const load = async (append) => {
+      try {
+        const data = await fetchComments(v.videoId, token, 'relevance');
+        token = data.nextPageToken || null;
+        const html = (data.items || []).map(commentHtml).join('');
+        const body = $('sheetBody');
+        body.querySelector('.spinner')?.remove(); body.querySelector('.sheet-more')?.remove();
+        if (!append && !html) body.innerHTML = `<p class="muted">${data.disabled ? 'Комментарии отключены.' : 'Комментариев пока нет.'}</p>`;
+        else body.insertAdjacentHTML('beforeend', html);
+        if (token) {
+          body.insertAdjacentHTML('beforeend', '<button class="btn btn-tonal more-btn sheet-more">Показать ещё</button>');
+          body.querySelector('.sheet-more').addEventListener('click', () => load(true));
+        }
+      } catch (err) { $('sheetBody').innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
+    };
+    load(false);
+  }
+
+  // ---------------------------------------------------------------- Library feeds
+  const FEEDS = {
+    history: { title: 'История', sub: 'Видео, которые ты открывал в VideoHub', icon: 'history', path: '/api/history', layout: 'list', empty: 'История просмотров пуста' },
+    'watch-later': { title: 'Смотреть позже', sub: 'Твой список VideoHub', icon: 'clock', path: '/api/watch-later', layout: 'grid', empty: 'Список «Смотреть позже» пуст' },
+    favorites: { title: 'Избранное', sub: 'Сохранённые видео VideoHub', icon: 'star', path: '/api/favorites', layout: 'grid', empty: 'В избранном пока ничего нет' },
+    liked: { title: 'Понравившиеся', sub: 'Видео, которые тебе понравились на YouTube', icon: 'like', path: '/api/youtube/liked', layout: 'grid', oauth: true, empty: 'Понравившихся видео не найдено' },
+    subscriptions: { title: 'Подписки', sub: 'Каналы, на которые ты подписан на YouTube', icon: 'subs', oauth: true },
+    playlists: { title: 'Плейлисты', sub: 'Коллекции VideoHub и плейлисты YouTube', icon: 'playlist' },
+  };
+  function connectPrompt(f) {
+    if (!state.account) return emptyHtml(f.icon, 'Войди в аккаунт', 'Войди через Google, чтобы видеть данные YouTube.', '<a class="btn btn-accent" href="#/account">Войти</a>');
+    return emptyHtml(f.icon, 'Подключи Google / YouTube', 'После разрешения Google здесь появятся твои данные YouTube (только чтение).', '<a class="btn btn-accent" href="#/account">Подключить</a>');
+  }
+  async function renderFeed(kind, params = {}) {
+    state.feed = { kind, token: null, params };
+    const f = FEEDS[kind] || {};
+    $('feedTitle').textContent = f.title || '';
+    $('feedSubtitle').textContent = f.sub || '';
+    $('feedChips').classList.add('hidden');
+    $('feedMore').classList.add('hidden');
+    const body = $('feedBody');
+    if (kind === 'playlist') return renderPlaylist(params.list, params.title);
+    if (f.oauth && !state.googleConnected) { body.innerHTML = connectPrompt(f); return; }
+    if (kind === 'subscriptions') return renderSubscriptions();
+    if (kind === 'playlists') return renderPlaylists();
+    body.innerHTML = f.layout === 'list' ? `<div class="list">${skeletonRows(5)}</div>` : `<div class="grid">${skeletonCards(8)}</div>`;
+    await loadFeedPage(kind, false);
+  }
+  async function loadFeedPage(kind, append) {
+    const f = FEEDS[kind]; const body = $('feedBody');
+    try {
+      const tokenParam = append && state.feed.token ? `?page_token=${encodeURIComponent(state.feed.token)}` : '';
+      const data = await api(f.path + tokenParam);
+      if (state.feed.kind !== kind) return;
+      let items = await enrichVideos(data.items || []);
+      register(items);
+      if (kind === 'favorites') state.favoriteIds = new Set(items.map((x) => x.videoId));
+      if (kind === 'watch-later') state.laterIds = new Set(items.map((x) => x.videoId));
+      if (!append) state.lastFeed = items; else state.lastFeed = state.lastFeed.concat(items);
+      const html = items.map(f.layout === 'list' ? rowHtml : cardHtml).join('');
+      if (!append) body.innerHTML = items.length ? `<div class="${f.layout === 'list' ? 'list' : 'grid'}">${html}</div>` : emptyHtml(f.icon, f.empty, '', '<a class="btn btn-tonal" href="#/">На главную</a>');
+      else body.firstElementChild?.insertAdjacentHTML('beforeend', html);
+      state.feed.token = data.nextPageToken || null;
+      $('feedMore').classList.toggle('hidden', !state.feed.token);
+      loadChannels(items.map((v) => v.channelId));
+    } catch (err) {
+      if (!append) body.innerHTML = emptyHtml(f.icon, 'Не удалось загрузить', err.message);
+      else toast(err.message);
+    }
+  }
+  $('feedMore').addEventListener('click', () => {
+    const k = state.feed.kind;
+    if (k === 'subscriptions') renderSubscriptions(true);
+    else if (k === 'playlist') renderPlaylist(state.feed.params.list, state.feed.params.title, true);
+    else if (k === 'playlists') renderPlaylists(true);
+    else loadFeedPage(k, true);
+  });
+
+  async function fetchSubscriptions(append = false) {
+    const data = await api(`/api/youtube/subscriptions${append && state.feed.token ? `?page_token=${encodeURIComponent(state.feed.token)}` : ''}`);
+    const items = data.items || [];
+    state.subs = append ? (state.subs || []).concat(items) : items;
+    items.forEach((c) => { if (c.channelId && !channelCache.get(c.channelId)) channelCache.set(c.channelId, { channelId: c.channelId, title: c.title, thumbnail: c.thumbnail }); });
+    return data;
+  }
+  async function renderSubscriptions(append = false) {
+    const body = $('feedBody');
+    if (!append) body.innerHTML = '<div class="spinner"></div>';
+    try {
+      const data = await fetchSubscriptions(append);
+      if (state.feed.kind !== 'subscriptions') return;
+      const html = (data.items || []).map((c) => `<a class="channel-card" href="${ytChannelUrl(c.channelId)}" target="_blank" rel="noopener noreferrer">${avatarHtml(c.channelId, c.title)}<b>${esc(decodeEntities(c.title))}</b><small>Открыть на YouTube</small></a>`).join('');
+      if (!append) body.innerHTML = html ? `<div class="channels">${html}</div>` : emptyHtml('subs', 'Подписок пока нет');
+      else body.querySelector('.channels')?.insertAdjacentHTML('beforeend', html);
+      state.feed.token = data.nextPageToken || null;
+      $('feedMore').classList.toggle('hidden', !state.feed.token);
+      renderSideSubs();
+    } catch (err) { if (!append) body.innerHTML = emptyHtml('subs', 'Не удалось загрузить подписки', err.message); else toast(err.message); }
+  }
+  function renderSideSubs() {
+    const node = $('sideSubs');
+    if (!state.googleConnected) { node.innerHTML = '<p class="side-hint">Подключи Google / YouTube, чтобы видеть подписки.</p>'; return; }
+    if (!state.subs) { node.innerHTML = ''; return; }
+    node.innerHTML = state.subs.slice(0, 7).map((c) => `<a class="side-link" href="${ytChannelUrl(c.channelId)}" target="_blank" rel="noopener">${avatarHtml(c.channelId, c.title)}<span style="overflow:hidden;text-overflow:ellipsis">${esc(decodeEntities(c.title))}</span></a>`).join('')
+      + (state.subs.length > 7 ? '<a class="side-link" href="#/feed/subscriptions"><svg class="ic"><use href="#i-down"/></svg><span>Все подписки</span></a>' : '');
+  }
+
+  function playlistCard({ href, title, sub, thumb, count }) {
+    return `<a class="playlist-card" href="${href}"><div class="thumb">${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy">` : ''}<span class="pl-count">${icon('playlist')}${count ?? ''}</span></div><b>${esc(title)}</b><small>${esc(sub)}</small></a>`;
+  }
+  async function renderPlaylists(append = false) {
+    const body = $('feedBody');
+    if (!append) body.innerHTML = '<div class="spinner"></div>';
+    const local = [];
+    if (!append) {
+      try {
+        const [later, fav] = await Promise.all([api('/api/watch-later'), api('/api/favorites')]);
+        state.laterIds = new Set((later.items || []).map((x) => x.videoId));
+        state.favoriteIds = new Set((fav.items || []).map((x) => x.videoId));
+        local.push(playlistCard({ href: '#/feed/watch-later', title: 'Смотреть позже', sub: 'VideoHub · личный список', thumb: later.items?.[0] && thumbFor(later.items[0]), count: later.items?.length || 0 }));
+        local.push(playlistCard({ href: '#/feed/favorites', title: 'Избранное', sub: 'VideoHub · личный список', thumb: fav.items?.[0] && thumbFor(fav.items[0]), count: fav.items?.length || 0 }));
+      } catch (_) {}
+    }
+    let yt = '', ytNote = '';
+    if (state.googleConnected) {
+      try {
+        const data = await api(`/api/youtube/playlists${append && state.feed.token ? `?page_token=${encodeURIComponent(state.feed.token)}` : ''}`);
+        yt = (data.items || []).map((p) => playlistCard({ href: `#/playlist?list=${encodeURIComponent(p.playlistId)}&title=${encodeURIComponent(p.title)}`, title: decodeEntities(p.title), sub: 'YouTube · плейлист', thumb: p.thumbnail, count: p.itemCount })).join('');
+        state.feed.token = data.nextPageToken || null;
+        $('feedMore').classList.toggle('hidden', !state.feed.token);
+      } catch (err) { ytNote = `<p class="muted">Плейлисты YouTube: ${esc(err.message)}</p>`; }
+    } else if (!append) {
+      ytNote = `<div class="feed-note">Подключи Google / YouTube в <a href="#/account" style="color:var(--accent)">аккаунте</a>, чтобы видеть свои плейлисты YouTube.</div>`;
+    }
+    if (state.feed.kind !== 'playlists') return;
+    if (append) { body.querySelector('.playlist-grid')?.insertAdjacentHTML('beforeend', yt); return; }
+    body.innerHTML = `${ytNote}<div class="playlist-grid">${local.join('')}${yt}</div>`;
+  }
+  async function renderPlaylist(listId, title, append = false) {
+    const body = $('feedBody');
+    $('feedTitle').textContent = title || 'Плейлист';
+    $('feedSubtitle').textContent = 'Плейлист YouTube';
+    if (!state.googleConnected) { body.innerHTML = connectPrompt(FEEDS.playlists); return; }
+    if (!append) body.innerHTML = `<div class="list compact">${skeletonRows(6)}</div>`;
+    try {
+      const data = await api(`/api/youtube/playlist-items?playlist_id=${encodeURIComponent(listId)}${append && state.feed.token ? `&page_token=${encodeURIComponent(state.feed.token)}` : ''}`);
+      const items = await enrichVideos(data.items || []);
+      register(items);
+      state.lastFeed = append ? state.lastFeed.concat(items) : items;
+      const html = items.map(rowHtml).join('');
+      if (!append) body.innerHTML = html ? `<div class="list compact">${html}</div>` : emptyHtml('playlist', 'Плейлист пуст');
+      else body.querySelector('.list')?.insertAdjacentHTML('beforeend', html);
+      state.feed.token = data.nextPageToken || null;
+      $('feedMore').classList.toggle('hidden', !state.feed.token);
+      loadChannels(items.map((v) => v.channelId));
+    } catch (err) { body.innerHTML = emptyHtml('playlist', 'Не удалось загрузить плейлист', err.message); }
+  }
+
+  // "You" hub (mobile library)
+  async function renderYou() {
+    const a = state.account;
+    $('youHead').innerHTML = a
+      ? `<span class="avatar avatar-xl lettered">${esc((a.display_name || a.username || '?')[0])}</span><div><h1>${esc(a.display_name || a.username || 'Аккаунт')}</h1><span class="muted">${esc(a.username ? '@' + a.username : a.email || '')}</span><br><a class="btn btn-tonal" href="#/account">Управление аккаунтом</a></div>`
+      : `<span class="avatar avatar-xl">${icon('user')}</span><div><h1>Гость</h1><span class="muted">Войди, чтобы синхронизировать библиотеку</span><br><a class="btn btn-accent" href="#/account">Войти</a></div>`;
+    const shelves = [['history', '/api/history'], ['watch-later', '/api/watch-later'], ['favorites', '/api/favorites']];
+    $('youShelves').innerHTML = shelves.map(([k]) => `<section class="shelf"><div class="shelf-head"><h2>${icon(FEEDS[k].icon)}${FEEDS[k].title}</h2><a class="btn btn-outline" href="#/feed/${k}">Все</a></div><div class="shelf-row" id="shelf-${k}"><div class="sk sk-thumb"></div><div class="sk sk-thumb"></div></div></section>`).join('')
+      + `<section class="shelf"><div class="shelf-head"><h2>${icon('playlist')}Плейлисты</h2><a class="btn btn-outline" href="#/feed/playlists">Все</a></div></section>`
+      + `<section class="shelf"><div class="shelf-head"><h2>${icon('like')}Понравившиеся</h2><a class="btn btn-outline" href="#/feed/liked">Открыть</a></div></section>`;
+    await Promise.all(shelves.map(async ([k, path]) => {
+      try {
+        const data = await api(path);
+        const items = await enrichVideos((data.items || []).slice(0, 12));
+        register(items);
+        if (k === 'favorites') state.favoriteIds = new Set((data.items || []).map((x) => x.videoId));
+        if (k === 'watch-later') state.laterIds = new Set((data.items || []).map((x) => x.videoId));
+        $(`shelf-${k}`).innerHTML = items.length ? items.map(cardHtml).join('') : `<p class="muted">${FEEDS[k].empty}</p>`;
+      } catch (err) { const n = $(`shelf-${k}`); if (n) n.innerHTML = `<p class="muted">${esc(err.message)}</p>`; }
+    }));
+  }
+
+  // ---------------------------------------------------------------- Account
   function setAuthMode(mode) {
     state.authMode = mode;
-    document.querySelectorAll('.auth-tab').forEach((button) => button.classList.toggle('active', button.dataset.authMode === mode));
+    qsa('[data-auth-mode]').forEach((b) => b.classList.toggle('active', b.dataset.authMode === mode));
     $('accountSubmit').textContent = mode === 'register' ? 'Создать аккаунт' : 'Войти';
     $('accountPassword').autocomplete = mode === 'register' ? 'new-password' : 'current-password';
   }
-  document.querySelectorAll('.auth-tab').forEach((button) => button.addEventListener('click', () => setAuthMode(button.dataset.authMode)));
-
-  $('accountForm').addEventListener('submit', async (event) => {
-    event.preventDefault();
+  qsa('[data-auth-mode]').forEach((b) => b.addEventListener('click', () => setAuthMode(b.dataset.authMode)));
+  $('accountForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
     const payload = { username: $('accountUsername').value.trim(), password: $('accountPassword').value };
-    const endpoint = state.authMode === 'register' ? '/api/auth/register' : '/api/auth/login';
     $('accountSubmit').disabled = true;
     try {
-      await api(endpoint, { method: 'POST', body: JSON.stringify(payload) });
+      await api(state.authMode === 'register' ? '/api/auth/register' : '/api/auth/login', { method: 'POST', body: JSON.stringify(payload) });
       $('accountPassword').value = '';
-      toast(state.authMode === 'register' ? 'Аккаунт VideoHub создан.' : 'Вход выполнен.');
+      toast(state.authMode === 'register' ? 'Аккаунт VideoHub создан' : 'Вход выполнен');
       await refreshAccount();
-    } catch (error) { toast(error.message); }
+      await loadLibraryIds();
+    } catch (err) { toast(err.message); }
     finally { $('accountSubmit').disabled = false; }
   });
-
   async function startOAuth(provider) {
-    const button = provider === 'google' ? $('googleLoginButton') : $('appleLoginButton');
-    const connectButton = $('googleConnectButton');
-    if (button) button.disabled = true;
-    if (connectButton) connectButton.disabled = true;
+    const buttons = [$('googleLoginButton'), $('appleLoginButton'), $('googleConnectButton')];
+    buttons.forEach((b) => { b.disabled = true; });
     try {
       const data = await api(`/api/auth/${provider}/start`, { method: 'POST', body: '{}' });
+      if (inTelegram && tg.openLink && provider === 'google') {
+        // Google blocks OAuth inside embedded webviews; continue in the external browser.
+        toast('Продолжи вход в открывшемся браузере');
+      }
       window.location.href = data.authUrl;
-    } catch (error) { toast(error.message); }
-    finally {
-      if (button) button.disabled = false;
-      if (connectButton) connectButton.disabled = false;
-    }
+    } catch (err) { toast(err.message); }
+    finally { buttons.forEach((b) => { b.disabled = false; }); }
   }
   $('googleLoginButton').addEventListener('click', () => startOAuth('google'));
   $('appleLoginButton').addEventListener('click', () => startOAuth('apple'));
@@ -266,101 +1076,156 @@
   async function refreshAccount() {
     try {
       const data = await api('/api/account');
-      $('accountSignedOut').classList.toggle('hidden', data.authenticated);
-      $('accountSignedIn').classList.toggle('hidden', !data.authenticated);
-      if (!data.authenticated) return;
-      const account = data.account || {};
-      $('profileName').textContent = account.username ? `@${account.username}` : (account.display_name || 'Аккаунт VideoHub');
-      $('profileEmail').textContent = account.email || 'Аккаунт VideoHub · синхронизация включена';
-      const connected = data.connections || [];
-      $('connectionList').innerHTML = connected.length ? connected.map((item) => `
-        <div class="connection-row"><span class="connection-dot"></span><span><b>${escapeHtml(item.provider === 'google' ? 'Google / YouTube' : 'Apple')}</b><small>${escapeHtml(item.email || item.display_name || 'Подключено')}</small></span><em>Подключено</em></div>`).join('') : '<p class="form-hint">Пока не подключено ни одного внешнего аккаунта.</p>';
-      const googleConnected = connected.some((item) => item.provider === 'google');
-      $('googleConnectButton').textContent = googleConnected ? '↻ Переподключить Google / YouTube' : 'G  Подключить Google / YouTube';
-      $('disconnectGoogleButton').classList.toggle('hidden', !googleConnected);
-      if (state.view === 'account') {
-        if (googleConnected) loadAccountData(state.accountData, false);
-        else {
-          $('accountDataGrid').innerHTML = '<div class="empty-state"><b>Подключи Google / YouTube</b><span>После разрешения Google здесь появятся твои подписки и понравившиеся видео.</span></div>';
-          $('accountMoreButton').classList.add('hidden');
-        }
-      }
-    } catch (error) { toast(error.message); }
-  }
-
-  function renderAccountData(items, kind, append = false) {
-    const grid = $('accountDataGrid');
-    if (!append) grid.innerHTML = '';
-    if (!items?.length) {
-      if (!append) grid.innerHTML = `<div class="empty-state"><b>${kind === 'subscriptions' ? 'Подписок пока не найдено' : 'Понравившихся видео не найдено'}</b><span>Проверь подключённый Google / YouTube аккаунт.</span></div>`;
-      return;
+      state.account = data.authenticated ? data.account : null;
+      state.connections = data.connections || [];
+      state.googleConnected = state.connections.some((c) => c.provider === 'google');
+    } catch (err) {
+      state.account = null; state.connections = []; state.googleConnected = false;
     }
-    if (kind === 'liked') {
-      const holder = document.createElement('div');
-      renderCards(items, holder, 'Пока пусто.');
-      while (holder.firstChild) grid.appendChild(holder.firstChild);
-      return;
-    }
-    items.forEach((channel) => {
-      const row = document.createElement('a');
-      row.className = 'channel-row';
-      row.href = `https://www.youtube.com/channel/${encodeURIComponent(channel.channelId || '')}`;
-      row.target = '_blank'; row.rel = 'noopener noreferrer';
-      row.innerHTML = `<img src="${escapeHtml(channel.thumbnail || '')}" alt=""><span><b>${escapeHtml(channel.title)}</b><small>Канал YouTube</small></span><em>↗</em>`;
-      grid.appendChild(row);
-    });
+    paintAccount();
+    if (state.googleConnected && !state.subs) fetchSubscriptions().then(renderSideSubs).catch(() => {});
+    else renderSideSubs();
   }
-
-  async function loadAccountData(kind, append = false) {
-    state.accountData = kind;
-    if (!append) state.accountNextPageToken = null;
-    document.querySelectorAll('[data-account-data]').forEach((button) => button.classList.toggle('active', button.dataset.accountData === kind));
-    if (!append) $('accountDataGrid').innerHTML = '<div class="empty-state"><b>Загружаем данные YouTube…</b></div>';
+  function paintAccount() {
+    const a = state.account;
+    $('accountSignedOut').classList.toggle('hidden', !!a);
+    $('accountSignedIn').classList.toggle('hidden', !a);
+    $('menuLogout').classList.toggle('hidden', !a);
+    const name = a ? (a.display_name || a.username || 'Аккаунт') : 'Гость';
+    const letter = esc((name || '?')[0]);
+    const av = a ? `<span class="avatar lettered">${letter}</span>` : `<span class="avatar">${icon('user')}</span>`;
+    $('topAvatar').outerHTML = av.replace('class="avatar', 'id="topAvatar" class="avatar');
+    $('menuAvatar').outerHTML = (a ? `<span class="avatar avatar-lg lettered">${letter}</span>` : `<span class="avatar avatar-lg">${icon('user')}</span>`).replace('class="avatar', 'id="menuAvatar" class="avatar');
+    $('menuName').textContent = name;
+    $('menuSub').textContent = a ? (a.username ? `@${a.username}` : a.email || '') : 'Войди, чтобы синхронизировать';
+    if (!a) return;
+    $('profileAvatar').outerHTML = `<span class="avatar avatar-xl lettered" id="profileAvatar">${letter}</span>`;
+    $('profileName').textContent = a.username ? `@${a.username}` : name;
+    $('profileEmail').textContent = a.email || 'Аккаунт VideoHub · синхронизация включена';
+    $('connectionList').innerHTML = state.connections.length ? state.connections.map((c) => `
+      <div class="conn">${c.provider === 'google' ? '<span class="g-mark">G</span>' : '<span class="apple-mark"></span>'}
+      <span><b>${c.provider === 'google' ? 'Google / YouTube' : 'Apple'}</b><small>${esc(c.email || c.display_name || 'Подключено')}</small></span>
+      <em>${icon('check')}Подключено</em></div>`).join('') : '<p class="hint">Пока не подключено ни одного внешнего аккаунта.</p>';
+    $('googleConnectLabel').textContent = state.googleConnected ? 'Переподключить Google / YouTube' : 'Подключить Google / YouTube';
+    $('disconnectGoogleButton').classList.toggle('hidden', !state.googleConnected);
+  }
+  async function logout() {
     try {
-      const path = kind === 'subscriptions' ? '/api/youtube/subscriptions' : '/api/youtube/liked';
-      const page = append && state.accountNextPageToken ? `?page_token=${encodeURIComponent(state.accountNextPageToken)}` : '';
-      const data = await api(path + page);
-      state.accountNextPageToken = data.nextPageToken || null;
-      renderAccountData(data.items || [], kind, append);
-      $('accountMoreButton').classList.toggle('hidden', !state.accountNextPageToken);
-    } catch (error) {
-      $('accountDataGrid').innerHTML = `<div class="empty-state"><b>Не удалось загрузить</b><span>${escapeHtml(error.message)}</span></div>`;
-      $('accountMoreButton').classList.add('hidden');
-    }
+      await api('/api/auth/logout', { method: 'POST', body: '{}' });
+      toast('Вы вышли из аккаунта'); state.subs = null;
+      await refreshAccount(); await loadLibraryIds();
+    } catch (err) { toast(err.message); }
   }
-  document.querySelectorAll('[data-account-data]').forEach((button) => button.addEventListener('click', () => loadAccountData(button.dataset.accountData)));
-  $('accountMoreButton').addEventListener('click', () => loadAccountData(state.accountData, true));
-
-  $('logoutButton').addEventListener('click', async () => {
-    try { await api('/api/auth/logout', { method: 'POST', body: '{}' }); toast('Вы вышли из аккаунта.'); await refreshAccount(); }
-    catch (error) { toast(error.message); }
-  });
+  $('logoutButton').addEventListener('click', logout);
+  $('menuLogout').addEventListener('click', () => { $('accountPopover').classList.add('hidden'); logout(); });
   $('disconnectGoogleButton').addEventListener('click', async () => {
-    try { await api('/api/youtube/disconnect', { method: 'POST', body: '{}' }); toast('Google / YouTube отключён.'); await refreshAccount(); }
-    catch (error) { toast(error.message); }
+    try { await api('/api/youtube/disconnect', { method: 'POST', body: '{}' }); toast('Google / YouTube отключён'); state.subs = null; await refreshAccount(); }
+    catch (err) { toast(err.message); }
   });
   $('deleteAccountButton').addEventListener('click', async () => {
-    if (!window.confirm('Удалить аккаунт VideoHub, избранное, историю и заметки? Это действие нельзя отменить.')) return;
-    try { await api('/api/account', { method: 'DELETE' }); toast('Аккаунт и данные VideoHub удалены.'); await refreshAccount(); }
-    catch (error) { toast(error.message); }
+    if (!window.confirm('Удалить аккаунт VideoHub, избранное, «Смотреть позже», историю и заметки? Это действие нельзя отменить.')) return;
+    try { await api('/api/account', { method: 'DELETE' }); toast('Аккаунт и данные VideoHub удалены'); state.subs = null; await refreshAccount(); await loadLibraryIds(); }
+    catch (err) { toast(err.message); }
   });
 
+  async function loadLibraryIds() {
+    try { const f = await api('/api/favorites'); state.favoriteIds = new Set((f.items || []).map((x) => x.videoId)); } catch (_) {}
+    try { const l = await api('/api/watch-later'); state.laterIds = new Set((l.items || []).map((x) => x.videoId)); } catch (_) {}
+  }
+
+  // ---------------------------------------------------------------- Router
+  function parseRoute() {
+    const raw = location.hash.replace(/^#/, '') || '/';
+    const [path, query = ''] = raw.split('?');
+    const params = Object.fromEntries(new URLSearchParams(query));
+    const parts = path.split('/').filter(Boolean);
+    if (!parts.length) return { name: 'home', params };
+    if (parts[0] === 'results') return { name: 'results', params };
+    if (parts[0] === 'watch') return { name: 'watch', params };
+    if (parts[0] === 'shorts') return { name: 'shorts', params: { ...params, id: parts[1] } };
+    if (parts[0] === 'account') return { name: 'account', params };
+    if (parts[0] === 'playlist') return { name: 'feed', params: { ...params, kind: 'playlist' } };
+    if (parts[0] === 'feed' && parts[1] === 'you') return { name: 'you', params };
+    if (parts[0] === 'feed' && FEEDS[parts[1]]) return { name: 'feed', params: { ...params, kind: parts[1] } };
+    return { name: 'home', params };
+  }
+  function navKey(route) {
+    if (route.name === 'feed') return route.params.kind === 'playlist' ? 'playlists' : route.params.kind;
+    return route.name;
+  }
+  let lastRouteName = null;
+  function handleRoute() {
+    const route = parseRoute();
+    const prev = state.route;
+    state.route = route;
+    closeSheet(); closeCardMenu(); closeDrawer();
+    document.body.classList.remove('search-active');
+
+    // leaving pages that own players
+    if (prev?.name === 'watch' && route.name !== 'watch') stopMain();
+    if (prev?.name === 'shorts' && route.name !== 'shorts') deactivateShort();
+
+    qsa('.view').forEach((v) => v.classList.toggle('active', v.dataset.view === route.name));
+    document.body.classList.toggle('route-watch', route.name === 'watch');
+    document.body.classList.toggle('route-shorts', route.name === 'shorts');
+    const key = navKey(route);
+    const mobileYou = ['history', 'watch-later', 'favorites', 'liked', 'playlists', 'account', 'you'].includes(key);
+    qsa('[data-route]').forEach((a) => a.classList.toggle('active', a.dataset.route === key || (a.classList.contains('bn-item') && a.dataset.route === 'you' && mobileYou)));
+    if (route.name !== 'watch') document.title = 'VideoHub';
+
+    // Telegram back button
+    if (tg?.BackButton) { try { route.name === 'home' ? tg.BackButton.hide() : tg.BackButton.show(); } catch (_) {} }
+
+    switch (route.name) {
+      case 'home':
+        if (!state.home.items.length && !state.home.loading) loadHome('', '');
+        else state.lastFeed = state.home.items;
+        break;
+      case 'results':
+        if (route.params.q && (route.params.q !== state.results.q || !state.results.items.length)) runSearch(route.params.q);
+        else state.lastFeed = state.results.items;
+        break;
+      case 'watch':
+        if (route.params.v && /^[A-Za-z0-9_-]{11}$/.test(route.params.v)) {
+          if (state.watch.video?.videoId !== route.params.v || prev?.name !== 'watch') openWatch(route.params.v);
+        } else location.hash = '#/';
+        break;
+      case 'shorts': {
+        const id = route.params.id && /^[A-Za-z0-9_-]{11}$/.test(route.params.id) ? route.params.id : null;
+        const fromSelf = prev?.name === 'shorts';
+        if (fromSelf) break; // URL updated by the feed itself
+        if (!state.shorts.loaded) loadShorts(false).then(() => { if (id && !state.shorts.items.some((x) => x.videoId === id)) insertShortFirst(id); else if (id) scrollToShort(state.shorts.items.findIndex((x) => x.videoId === id), false); });
+        else if (id) insertShortFirst(id);
+        else { state.shorts.active = -1; const idx = Math.max(0, currentShortIndex()); setTimeout(() => activateShort(idx), 60); }
+        setTimeout(() => feedEl.focus({ preventScroll: true }), 50);
+        break;
+      }
+      case 'feed': renderFeed(route.params.kind, route.params); window.scrollTo({ top: 0 }); break;
+      case 'you': if (!mqMobile.matches) { location.replace('#/feed/history'); return; } renderYou(); break;
+      case 'account': refreshAccount(); window.scrollTo({ top: 0 }); break;
+      default: break;
+    }
+    lastRouteName = route.name;
+  }
+  window.addEventListener('hashchange', handleRoute);
+  if (tg?.BackButton) { try { tg.BackButton.onClick(() => { if (history.length > 1) history.back(); else location.hash = '#/'; }); } catch (_) {} }
+
+  // ---------------------------------------------------------------- Boot
   async function init() {
+    handleRoute();
     try {
       const status = await api('/api/status');
-      $('statusText').textContent = status.ready ? `Поиск подключён · лимит ${status.searchLimit} запросов/24 ч.` : status.message;
-      $('statusDot').classList.toggle('ok', status.ready);
-    } catch (error) { $('statusText').textContent = error.message; }
-    try {
-      const favorites = await api('/api/favorites');
-      state.favoriteIds = new Set((favorites.items || []).map((item) => item.videoId));
-    } catch (_) {}
-    await refreshAccount();
+      state.status = status;
+      $('statusText').textContent = status.ready ? `Поиск подключён · ${status.searchLimit} запросов/24 ч` : status.message;
+      $('statusDot').classList.toggle('ok', !!status.ready);
+      if (!status.ready) $('notifDot').classList.remove('hidden');
+    } catch (err) { $('statusText').textContent = err.message; }
+    await Promise.all([loadLibraryIds(), refreshAccount()]);
+    if (!state.account || !state.googleConnected) $('notifDot').classList.remove('hidden');
+    syncWatchButtons();
   }
   function setupPolicyGate() {
-    const gate = $('policyGate');
-    const checkbox = $('policyCheck');
-    const accept = $('policyAccept');
+    const gate = $('policyGate'), checkbox = $('policyCheck'), accept = $('policyAccept');
     const accepted = localStorage.getItem('videohub-policy') === POLICY_VERSION;
     gate.classList.toggle('hidden', accepted);
     accept.disabled = !checkbox.checked;

@@ -374,6 +374,62 @@ async def youtube_liked(request: Request, page_token: str | None = None):
     return {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
 
 
+@router.get("/api/youtube/playlists")
+async def youtube_playlists(request: Request, page_token: str | None = None):
+    from .security import current_user
+    user_id = current_user(request)
+    token, linked = await google_access_token(user_id)
+    params = {"part": "snippet,contentDetails", "mine": "true", "maxResults": 50}
+    if page_token:
+        params["pageToken"] = page_token
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get("https://www.googleapis.com/youtube/v3/playlists", params=params,
+                                    headers={"Authorization": f"Bearer {token}"})
+        data = response.json()
+    if response.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось получить плейлисты YouTube.")
+    items = []
+    for row in data.get("items", []):
+        snippet = row.get("snippet", {})
+        thumbnails = snippet.get("thumbnails", {})
+        thumbnail = (thumbnails.get("high") or thumbnails.get("medium") or thumbnails.get("default") or {}).get("url", "")
+        items.append({"playlistId": row.get("id"), "title": snippet.get("title", "Плейлист"),
+                      "channelTitle": snippet.get("channelTitle", ""), "thumbnail": thumbnail,
+                      "itemCount": row.get("contentDetails", {}).get("itemCount", 0)})
+    return {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
+
+
+@router.get("/api/youtube/playlist-items")
+async def youtube_playlist_items(request: Request, playlist_id: str, page_token: str | None = None):
+    from .security import current_user
+    if not __import__("re").fullmatch(r"[A-Za-z0-9_-]{10,64}", playlist_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID плейлиста.")
+    user_id = current_user(request)
+    token, linked = await google_access_token(user_id)
+    params = {"part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": 50}
+    if page_token:
+        params["pageToken"] = page_token
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get("https://www.googleapis.com/youtube/v3/playlistItems", params=params,
+                                    headers={"Authorization": f"Bearer {token}"})
+        data = response.json()
+    if response.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось получить видео плейлиста.")
+    items = []
+    for row in data.get("items", []):
+        snippet = row.get("snippet", {})
+        video_id = row.get("contentDetails", {}).get("videoId") or snippet.get("resourceId", {}).get("videoId")
+        if not video_id or snippet.get("title") in {"Private video", "Deleted video"}:
+            continue
+        thumbnails = snippet.get("thumbnails", {})
+        thumbnail = (thumbnails.get("high") or thumbnails.get("medium") or thumbnails.get("default") or {}).get("url", "")
+        items.append({"videoId": video_id, "title": snippet.get("title", "Видео"),
+                      "description": snippet.get("description", ""),
+                      "channelTitle": snippet.get("videoOwnerChannelTitle", "YouTube"),
+                      "publishedAt": row.get("contentDetails", {}).get("videoPublishedAt", ""), "thumbnail": thumbnail})
+    return {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
+
+
 @router.post("/api/youtube/disconnect")
 async def youtube_disconnect(request: Request):
     from .security import optional_account
@@ -421,8 +477,8 @@ async def delete_account(request: Request):
                 pass
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        for table in ("favorites", "history", "notes", "account_sessions", "oauth_accounts"):
-            conn.execute(f"DELETE FROM {table} WHERE " + ("user_id=?" if table in {"favorites", "history", "notes"} else "account_id=?"), (account_id,))
+        for table in ("favorites", "history", "notes", "watch_later", "account_sessions", "oauth_accounts"):
+            conn.execute(f"DELETE FROM {table} WHERE " + ("user_id=?" if table in {"favorites", "history", "notes", "watch_later"} else "account_id=?"), (account_id,))
         conn.execute("DELETE FROM search_log WHERE user_id=?", (account_id,))
         conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
     from fastapi.responses import JSONResponse

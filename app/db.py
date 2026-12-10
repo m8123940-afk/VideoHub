@@ -47,6 +47,13 @@ def init_db() -> None:
                 watched_at REAL NOT NULL,
                 PRIMARY KEY(user_id, video_id)
             );
+            CREATE TABLE IF NOT EXISTS watch_later (
+                user_id TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                item_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY(user_id, video_id)
+            );
             CREATE TABLE IF NOT EXISTS notes (
                 user_id TEXT NOT NULL,
                 video_id TEXT NOT NULL,
@@ -183,6 +190,28 @@ def list_favorites(user_id: str, limit: int = 100) -> list[dict[str, Any]]:
     with connect() as conn:
         rows = conn.execute(
             "SELECT item_json FROM favorites WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
+            (user_id, limit),
+        ).fetchall()
+    return [json.loads(row["item_json"]) for row in rows]
+
+
+def add_watch_later(user_id: str, item: dict[str, Any]) -> None:
+    with connect() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO watch_later(user_id,video_id,item_json,created_at) VALUES(?,?,?,?)",
+            (user_id, item["videoId"], json.dumps(item, ensure_ascii=False), time.time()),
+        )
+
+
+def remove_watch_later(user_id: str, video_id: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM watch_later WHERE user_id=? AND video_id=?", (user_id, video_id))
+
+
+def list_watch_later(user_id: str, limit: int = 200) -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT item_json FROM watch_later WHERE user_id=? ORDER BY created_at DESC LIMIT ?",
             (user_id, limit),
         ).fetchall()
     return [json.loads(row["item_json"]) for row in rows]
@@ -340,3 +369,7 @@ def merge_user_data(source_user_id: str | None, target_user_id: str) -> None:
         conn.execute("DELETE FROM favorites WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM history WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM notes WHERE user_id=?", (source_user_id,))
+        conn.execute("""INSERT OR IGNORE INTO watch_later(user_id,video_id,item_json,created_at)
+                       SELECT ?,video_id,item_json,created_at FROM watch_later WHERE user_id=?""",
+                     (target_user_id, source_user_id))
+        conn.execute("DELETE FROM watch_later WHERE user_id=?", (source_user_id,))

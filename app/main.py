@@ -19,6 +19,9 @@ from .db import (
     save_history,
     get_note,
     save_note,
+    add_watch_later,
+    list_watch_later,
+    remove_watch_later,
     set_cache,
 )
 from .security import current_user
@@ -153,6 +156,7 @@ async def search_videos(
             "title": snippet.get("title", "Без названия"),
             "description": snippet.get("description", ""),
             "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
+            "channelId": snippet.get("channelId", ""),
             "publishedAt": snippet.get("publishedAt", ""),
             "thumbnail": thumbnail,
             "kind": kind,
@@ -234,3 +238,191 @@ async def note_put(video_id: str, payload: NotePayload, user_id: str = Depends(c
         raise HTTPException(status_code=400, detail="Некорректный ID видео.")
     save_note(user_id, video_id, payload.note)
     return {"ok": True}
+
+
+# --------------------------- Watch later (VideoHub) ---------------------------
+
+@app.get("/api/watch-later")
+async def watch_later(user_id: str = Depends(current_user)) -> dict[str, Any]:
+    return {"items": list_watch_later(user_id)}
+
+
+@app.post("/api/watch-later")
+async def watch_later_add(video: VideoPayload, user_id: str = Depends(current_user)) -> dict[str, bool]:
+    add_watch_later(user_id, video.checked())
+    return {"ok": True}
+
+
+@app.delete("/api/watch-later/{video_id}")
+async def watch_later_delete(video_id: str, user_id: str = Depends(current_user)) -> dict[str, bool]:
+    if not VIDEO_ID_RE.fullmatch(video_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID видео.")
+    remove_watch_later(user_id, video_id)
+    return {"ok": True}
+
+
+# ------------------- Cheap read-only YouTube Data API helpers -------------------
+# videos.list / channels.list / commentThreads.list cost 1 quota unit each,
+# so they are not counted against the app's search.list limit.
+
+CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+CATEGORY_RE = re.compile(r"^\d{1,3}$")
+
+
+async def _youtube_get(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
+    if not settings.youtube_api_key:
+        raise HTTPException(status_code=503, detail="Добавь YOUTUBE_API_KEY в файл .env.")
+    try:
+        async with httpx.AsyncClient(timeout=18) as client:
+            response = await client.get(f"https://www.googleapis.com/youtube/v3/{endpoint}",
+                                        params={**params, "key": settings.youtube_api_key})
+        data = response.json()
+    except (httpx.RequestError, ValueError):
+        raise HTTPException(status_code=502, detail="Не удалось связаться с YouTube.")
+    if response.is_error or "error" in data:
+        reason = ""
+        try:
+            reason = data["error"]["errors"][0].get("reason", "")
+        except (KeyError, IndexError, TypeError):
+            pass
+        raise HTTPException(status_code=404 if response.status_code == 404 else 502,
+                            detail=reason or data.get("error", {}).get("message", "Ошибка YouTube API"))
+    return data
+
+
+def _thumb(snippet: dict[str, Any]) -> str:
+    thumbs = snippet.get("thumbnails", {})
+    return (thumbs.get("maxres") or thumbs.get("standard") or thumbs.get("high")
+            or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
+
+
+def _video_row(row: dict[str, Any]) -> dict[str, Any]:
+    snippet = row.get("snippet", {})
+    stats = row.get("statistics", {})
+    return {
+        "videoId": row.get("id"),
+        "title": snippet.get("title", "Без названия"),
+        "description": snippet.get("description", ""),
+        "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
+        "channelId": snippet.get("channelId", ""),
+        "publishedAt": snippet.get("publishedAt", ""),
+        "thumbnail": _thumb(snippet),
+        "duration": row.get("contentDetails", {}).get("duration", ""),
+        "viewCount": stats.get("viewCount"),
+        "likeCount": stats.get("likeCount"),
+        "commentCount": stats.get("commentCount"),
+        "liveBroadcastContent": snippet.get("liveBroadcastContent", "none"),
+    }
+
+
+@app.get("/api/trending")
+async def trending(
+    category: str | None = Query(default=None, max_length=3),
+    page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
+    user_id: str = Depends(current_user),
+) -> dict[str, Any]:
+    if category and not CATEGORY_RE.fullmatch(category):
+        raise HTTPException(status_code=400, detail="Некорректная категория.")
+    cache_key = f"trending::{category or 'all'}::{page_token or 'first'}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    params: dict[str, Any] = {"part": "snippet,statistics,contentDetails", "chart": "mostPopular",
+                              "regionCode": "UZ", "hl": "ru", "maxResults": 24}
+    if category:
+        params["videoCategoryId"] = category
+    if page_token:
+        params["pageToken"] = page_token
+    try:
+        data = await _youtube_get("videos", params)
+    except HTTPException as exc:
+        if exc.status_code in {404, 502} and category:
+            # The chart isn't available for every category in every region.
+            return {"items": [], "nextPageToken": None, "unavailable": True, "source": "YouTube"}
+        raise
+    payload = {"items": [_video_row(r) for r in data.get("items", [])],
+               "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
+    set_cache(cache_key, payload, settings.cache_ttl_seconds)
+    return payload
+
+
+@app.get("/api/videos")
+async def video_details(ids: str = Query(min_length=11, max_length=600), user_id: str = Depends(current_user)) -> dict[str, Any]:
+    id_list = [v for v in dict.fromkeys(ids.split(",")) if VIDEO_ID_RE.fullmatch(v)][:50]
+    if not id_list:
+        raise HTTPException(status_code=400, detail="Некорректный ID видео.")
+    cache_key = "videos::" + ",".join(sorted(id_list))
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    data = await _youtube_get("videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(id_list), "hl": "ru"})
+    payload = {"items": [_video_row(r) for r in data.get("items", [])], "source": "YouTube"}
+    set_cache(cache_key, payload, settings.cache_ttl_seconds)
+    return payload
+
+
+@app.get("/api/channels")
+async def channel_details(ids: str = Query(min_length=24, max_length=1300), user_id: str = Depends(current_user)) -> dict[str, Any]:
+    id_list = [v for v in dict.fromkeys(ids.split(",")) if CHANNEL_ID_RE.fullmatch(v)][:50]
+    if not id_list:
+        raise HTTPException(status_code=400, detail="Некорректный ID канала.")
+    cache_key = "channels::" + ",".join(sorted(id_list))
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    data = await _youtube_get("channels", {"part": "snippet,statistics", "id": ",".join(id_list)})
+    items = []
+    for row in data.get("items", []):
+        snippet = row.get("snippet", {})
+        stats = row.get("statistics", {})
+        thumbs = snippet.get("thumbnails", {})
+        items.append({
+            "channelId": row.get("id"),
+            "title": snippet.get("title", "Канал"),
+            "handle": snippet.get("customUrl", ""),
+            "thumbnail": (thumbs.get("medium") or thumbs.get("default") or {}).get("url", ""),
+            "subscriberCount": None if stats.get("hiddenSubscriberCount") else stats.get("subscriberCount"),
+        })
+    payload = {"items": items, "source": "YouTube"}
+    set_cache(cache_key, payload, 3600)
+    return payload
+
+
+@app.get("/api/comments/{video_id}")
+async def comments(
+    video_id: str,
+    page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
+    order: str = Query(default="relevance", pattern="^(relevance|time)$"),
+    user_id: str = Depends(current_user),
+) -> dict[str, Any]:
+    if not VIDEO_ID_RE.fullmatch(video_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID видео.")
+    cache_key = f"comments::{video_id}::{order}::{page_token or 'first'}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    params: dict[str, Any] = {"part": "snippet", "videoId": video_id, "maxResults": 20,
+                              "order": order, "textFormat": "plainText"}
+    if page_token:
+        params["pageToken"] = page_token
+    try:
+        data = await _youtube_get("commentThreads", params)
+    except HTTPException as exc:
+        if exc.detail in {"commentsDisabled", "videoNotFound", "forbidden"} or exc.status_code == 404:
+            return {"items": [], "nextPageToken": None, "disabled": True, "source": "YouTube"}
+        raise
+    items = []
+    for row in data.get("items", []):
+        top = row.get("snippet", {}).get("topLevelComment", {}).get("snippet", {})
+        items.append({
+            "author": top.get("authorDisplayName", ""),
+            "authorAvatar": top.get("authorProfileImageUrl", ""),
+            "authorChannelUrl": top.get("authorChannelUrl", ""),
+            "text": top.get("textDisplay", ""),
+            "likeCount": top.get("likeCount", 0),
+            "publishedAt": top.get("publishedAt", ""),
+            "replyCount": row.get("snippet", {}).get("totalReplyCount", 0),
+        })
+    payload = {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
+    set_cache(cache_key, payload, settings.cache_ttl_seconds)
+    return payload
