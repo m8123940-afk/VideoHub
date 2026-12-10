@@ -505,6 +505,7 @@ async def trending(
 async def recommendations(
     topic: str | None = Query(default=None, max_length=100),
     page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
+    kind: str = Query(default="videos", pattern="^(videos|shorts)$"),
     user_id: str = Depends(current_user),
 ) -> dict[str, Any]:
     """Build a per-user feed from shared YouTube candidates and local behavior signals."""
@@ -515,7 +516,7 @@ async def recommendations(
     signals = get_recommendation_signals(user_id)
     profile = build_profile(signals)
     if not chosen_topic:
-        chosen_topic = choose_topic(signals, profile)
+        chosen_topic = choose_topic(signals, profile, bucket=f"{user_id}:{int(time.time() // 3600)}")
     chosen_topic = chosen_topic[:100]
     cursor_scope = chosen_topic.casefold() if len(chosen_topic) >= 2 else "__trending__"
     # A per-account cursor moves to later YouTube pages on a fresh home visit.
@@ -539,7 +540,7 @@ async def recommendations(
     # Search candidates are cached without any user-specific ranking. This shares
     # expensive discovery results safely while each account receives its own ranking.
     if len(chosen_topic) >= 2 and settings.youtube_api_key:
-        candidate_key = f"recommendation-candidates::{chosen_topic.casefold()}::{effective_page_token or 'first'}"
+        candidate_key = f"recommendation-candidates::{kind}::{chosen_topic.casefold()}::{effective_page_token or 'first'}"
         candidate_payload = get_cache(candidate_key)
         if candidate_payload is not None:
             search_cached = True
@@ -553,6 +554,8 @@ async def recommendations(
                     "part": "snippet", "q": chosen_topic, "type": "video", "maxResults": 24,
                     "safeSearch": "strict", "order": "relevance",
                 }
+                if kind == "shorts":
+                    params["videoDuration"] = "short"
                 if effective_page_token:
                     params["pageToken"] = effective_page_token
                 async with httpx.AsyncClient(timeout=18) as client:
@@ -612,7 +615,7 @@ async def recommendations(
             while (not page_token and page_count < 3 and page_payload.get("nextPageToken")
                    and len({str(x.get("videoId")) for x in candidates if x.get("videoId") and str(x.get("videoId")) not in seen_ids}) < 18):
                 following_token = str(page_payload["nextPageToken"])
-                page_key = f"recommendation-candidates::{chosen_topic.casefold()}::{following_token}"
+                page_key = f"recommendation-candidates::{kind}::{chosen_topic.casefold()}::{following_token}"
                 following_payload = get_cache(page_key)
                 if following_payload is None:
                     try:
@@ -627,6 +630,8 @@ async def recommendations(
                         "part": "snippet", "q": chosen_topic, "type": "video", "maxResults": 24,
                         "safeSearch": "strict", "order": "relevance", "pageToken": following_token,
                     }
+                    if kind == "shorts":
+                        page_params["videoDuration"] = "short"
                     try:
                         async with httpx.AsyncClient(timeout=18) as client:
                             page_response = await client.get(
@@ -694,19 +699,38 @@ async def recommendations(
     except HTTPException as exc:
         quota_notice = quota_notice or str(exc.detail)
 
+    # Cheap discovery (videos.list, 1 quota unit per page, shared cache): the popular
+    # chart for the user's strongest categories. Each category keeps its own per-user
+    # cursor, so repeated visits move through the chart instead of replaying page one.
+    if not page_token:
+        for category_id, _weight in profile["positiveCategories"].most_common(2):
+            scope = f"popular-{category_id}"
+            try:
+                popular = await trending(category=category_id, page_token=get_recommendation_cursor(user_id, scope),
+                                         user_id=user_id)
+            except HTTPException as exc:
+                quota_notice = quota_notice or str(exc.detail)
+                continue
+            candidates.extend(popular.get("items", []))
+            set_recommendation_cursor(user_id, scope, popular.get("nextPageToken"))
+
     if cursor_advance_allowed:
         set_recommendation_cursor(user_id, cursor_scope, next_page_token)
 
     # Include recent uploads from a small rotating sample of the user's subscribed
     # channels. Public playlist results are cached per channel and shared safely.
-    subscription_rows = signals.get("subscriptions", [])
-    if subscription_rows:
+    # Subscriptions plus channels the user liked. Rotated every 15 minutes so new uploads
+    # keep arriving without a search call per user.
+    subscription_rows = list(signals.get("subscriptions", []))
+    liked_channel_rows = [{"channel_id": cid} for cid, _w in profile["likedChannels"].most_common(8) if cid]
+    channel_pool = subscription_rows + liked_channel_rows
+    if channel_pool:
         import random as _random
         sample_seed = f"{user_id}:{int(time.time() // 900)}"
         sample_rng = _random.Random(sample_seed)
-        chosen_subs = list(subscription_rows)
+        chosen_subs = list(channel_pool)
         sample_rng.shuffle(chosen_subs)
-        chosen_subs = chosen_subs[:3]
+        chosen_subs = chosen_subs[:4]
         channel_ids = [str(row.get("channel_id")) for row in chosen_subs if row.get("channel_id")]
         uploads_map: dict[str, str] = {}
         missing_channels = []
@@ -776,16 +800,22 @@ async def recommendations(
             candidates = [{**item, **{k: v for k, v in detail_map.get(item.get("videoId"), {}).items() if v not in (None, "")}}
                           for item in candidates]
 
+    if kind == "shorts":
+        candidates = [c for c in candidates if 0 < _duration_seconds(str(c.get("duration") or "")) <= 180]
+
     ignored_channels = profile.get("ignoredChannels", set())
+    # Videos shown in the last two days are suppressed while the pool is healthy, so a
+    # reload shows new items instead of the same first page.
+    recent_ids = get_recently_exposed_video_ids(user_id, days=2)
     available_fresh = {
         str(item.get("videoId")) for item in candidates
         if item.get("videoId")
-        and str(item.get("videoId")) not in watched_ids | seen_ids
+        and str(item.get("videoId")) not in watched_ids | recent_ids
         and str(item.get("channelId") or "") not in ignored_channels
     }
     # If we have a healthy pool, avoid showing any card already surfaced in the
     # recent week. When the pool is thin, keep seen items as a low-score fallback.
-    suppress_recent = seen_ids if len(available_fresh) >= 12 else set()
+    suppress_recent = recent_ids if len(available_fresh) >= 8 else set()
     ranked = rank_candidates(
         candidates, signals, seen_ids=seen_ids, limit=24,
         seed=f"{user_id}:{time.time_ns()}:{chosen_topic}",
@@ -798,6 +828,7 @@ async def recommendations(
         "items": ranked,
         "nextPageToken": next_page_token,
         "source": "VideoHub personalized ranking",
+        "kind": kind,
         "personalized": bool(profile["hasSignals"]),
         "interest": chosen_topic or None,
         "cachedCandidates": search_cached,

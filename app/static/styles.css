@@ -837,12 +837,22 @@ html[data-theme="light"] .logo-img { filter: invert(1) hue-rotate(180deg) satura
 .channel-search.hidden { display: none; }
 .channel-search input { flex: 1; min-width: 0; border-radius: 999px; border: 1px solid var(--line, rgba(255,255,255,.12)); background: var(--surface, #1f1f23); color: inherit; padding: 9px 14px; font: inherit; }
 
-.intro { position: fixed; inset: 0; z-index: 999; display: grid; place-items: center; background: #0f0f11; opacity: 0; visibility: hidden; pointer-events: none; }
-.intro.play { animation: introFade 1.7s ease forwards; visibility: visible; pointer-events: auto; }
-.intro-mark { display: flex; flex-direction: column; align-items: center; gap: 14px; opacity: 0; transform: scale(.85); }
-.intro.play .intro-mark { animation: introMark 1.7s cubic-bezier(.2,.8,.2,1) forwards; }
-.intro-word { font-size: 34px; font-weight: 800; letter-spacing: -.6px; color: #fff; }
+.intro { position: fixed; inset: 0; z-index: 999; display: grid; place-items: center; background: #0b0b0d; opacity: 0; visibility: hidden; pointer-events: none; overflow: hidden; }
+.intro.play { visibility: visible; animation: introOut 2.6s ease forwards; }
+.intro-glow { position: absolute; width: 520px; height: 520px; border-radius: 50%; background: radial-gradient(circle, rgba(47,134,255,.28), transparent 65%); transform: scale(.4); opacity: 0; }
+.intro.play .intro-glow { animation: glowIn 1.6s ease .1s forwards; }
+.intro-stack { position: relative; display: flex; flex-direction: column; align-items: center; gap: 16px; }
+.intro-mark { opacity: 0; transform: scale(.4) rotate(-8deg); filter: drop-shadow(0 6px 24px rgba(47,134,255,.35)); }
+.intro.play .intro-mark { animation: markIn .9s cubic-bezier(.2,1.25,.35,1) .15s forwards; }
+.intro-word { position: relative; overflow: hidden; font-size: 36px; font-weight: 800; letter-spacing: -.8px; color: #fff; padding: 2px 4px; }
+.intro-word span { display: inline-block; transform: translateY(115%); }
 .intro-word b { color: var(--accent, #2f86ff); font-weight: 800; }
-@keyframes introFade { 0% { opacity: 0; visibility: visible; } 12% { opacity: 1; } 78% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
-@keyframes introMark { 0% { opacity: 0; transform: scale(.85); } 35% { opacity: 1; transform: scale(1); } 80% { opacity: 1; transform: scale(1); } 100% { opacity: 0; transform: scale(1.02); } }
-@media (prefers-reduced-motion: reduce) { .intro.play, .intro.play .intro-mark { animation-duration: .01s; } }
+.intro-word::after { content: ""; position: absolute; top: 0; bottom: 0; left: -40%; width: 30%; background: linear-gradient(100deg, transparent, rgba(255,255,255,.35), transparent); transform: skewX(-18deg); opacity: 0; }
+.intro.play .intro-word span { animation: wordUp .75s cubic-bezier(.2,.9,.25,1) .55s forwards; }
+.intro.play .intro-word::after { animation: sweep .9s ease 1.2s forwards; }
+@keyframes introOut { 0%, 82% { opacity: 1; } 100% { opacity: 0; visibility: hidden; } }
+@keyframes glowIn { to { opacity: 1; transform: scale(1); } }
+@keyframes markIn { to { opacity: 1; transform: scale(1) rotate(0); } }
+@keyframes wordUp { to { transform: translateY(0); } }
+@keyframes sweep { 0% { opacity: 1; left: -40%; } 100% { opacity: 0; left: 120%; } }
+@media (prefers-reduced-motion: reduce) { .intro.play, .intro.play * { animation-duration: .01s !important; animation-delay: 0s !important; } }

@@ -558,12 +558,6 @@
         if (h.q) params.set('topic', h.q);
         if (append && h.token) params.set('pageToken', h.token);
         data = await api(`/api/recommendations?${params.toString()}`);
-        if (!append) {
-          $('homeNote').textContent = data.personalized
-            ? `Рекомендации по твоим интересам: ${data.interest}`
-            : 'Пока мало данных для персональной подборки. Здесь показываются популярные видео; поиск и просмотры помогут настроить рекомендации.';
-          $('homeNote').classList.remove('hidden');
-        }
         data.items = await enrichVideos(data.items || []);
       } else if (h.mode === 'trending') {
         data = await api(`/api/trending?${h.cat ? `category=${h.cat}&` : ''}${append ? `pageToken=${encodeURIComponent(h.token)}` : ''}`);
@@ -1110,6 +1104,8 @@
     const el = $('intro');
     if (!el) return;
     el.classList.remove('play'); void el.offsetWidth; el.classList.add('play');
+    clearTimeout(playIntro.timer);
+    playIntro.timer = setTimeout(() => el.classList.remove('play'), 2600);
   }
 
   // Pull down on Home (touch) to refresh the feed.
@@ -1203,7 +1199,7 @@
     s.loading = true;
     if (!append) feedEl.innerHTML = '<div class="short"><div class="short-stage sk"></div></div>';
     try {
-      const data = await api(`/api/search?q=${encodeURIComponent(s.query)}&kind=shorts${append ? `&pageToken=${encodeURIComponent(s.token)}` : ''}`);
+      const data = await api(`/api/recommendations?kind=shorts${append ? `&pageToken=${encodeURIComponent(s.token)}` : ''}`);
       let items = (data.items || []).map((v) => ({ ...v, kind: 'shorts' }));
       items = await enrichVideos(items);
       const durationSeconds = (value) => {

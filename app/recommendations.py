@@ -201,29 +201,37 @@ def _add_document_terms(counter: Counter[str], item: dict[str, Any], weight: flo
         counter[word] += weight * 0.18
 
 
-def choose_topic(signals: dict[str, Any], profile: dict[str, Any]) -> str:
-    """Choose current intent, otherwise blend the strongest learned interests."""
-    searches = signals.get("searches", [])
-    best_phrase = ""
-    best_score = 0.0
-    for row in searches:
-        phrase = " ".join(str(row.get("query") or "").split()).strip()
-        if not phrase:
+def choose_topic(signals: dict[str, Any], profile: dict[str, Any], bucket: str = "") -> str:
+    """Pick one search seed for this visit from several strong interests.
+
+    A single old or one-off query must not decide the whole feed, so the seed
+    rotates across a few interests. The choice is stable within one time bucket
+    (for example one hour), so reloading the page does not change the topic.
+    """
+    options: list[tuple[float, str]] = []
+    for row in signals.get("searches", []):
+        phrase = " ".join(str(row.get("query") or "").split()).strip()[:100]
+        if len(phrase) < 2:
             continue
         last_used = float(row.get("last_used") or 0)
         age_days = max(0.0, (time.time() - last_used) / 86400.0)
-        uses = min(8.0, max(1.0, float(row.get("uses") or 1)))
-        score = (1.0 + math.log1p(uses)) * _decay(last_used, 14)
-        if age_days > 30:
-            score *= 0.15
-        if score > best_score:
-            best_phrase, best_score = phrase, score
-    # A very recent deliberate query is a useful seed, but old searches must not
-    # dominate the home feed for months.
-    if best_phrase and best_score >= 0.7:
-        return best_phrase[:100]
-    terms = [word for word, weight in profile["positive"].most_common(6) if weight >= 0.25]
-    return " ".join(terms[:4])[:100]
+        uses = max(1, int(row.get("uses") or 1))
+        if age_days > 21:
+            continue
+        # One search is only a weak hint. A repeated or very recent search is a real interest.
+        if uses < 2 and age_days > 1:
+            continue
+        score = (1.0 + math.log1p(min(uses, 8))) * _decay(last_used, 10)
+        if score >= 0.6:
+            options.append((score, phrase))
+    options.sort(reverse=True)
+    choices = [phrase for _score, phrase in options[:3]]
+    terms = [word for word, weight in profile["positive"].most_common(8) if weight >= 0.25]
+    if len(terms) >= 2:
+        choices.append(" ".join(terms[:3])[:100])
+    if not choices:
+        return ""
+    return random.Random(f"topic:{bucket}").choice(choices)[:100]
 
 
 def _candidate_score(item: dict[str, Any], profile: dict[str, Any], seen_ids: set[str], base_index: int) -> float:
