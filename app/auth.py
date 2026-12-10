@@ -172,7 +172,9 @@ async def _start_oauth(provider: str, request: Request, handoff: bool = False):
             "client_id": settings.google_client_id,
             "redirect_uri": settings.google_redirect_uri,
             "response_type": "code",
-            "scope": "openid email profile https://www.googleapis.com/auth/youtube.readonly",
+            # youtube.force-ssl enables reading plus the explicit actions exposed
+            # in VideoHub (ratings and subscribe/unsubscribe). No upload scope is requested.
+            "scope": "openid email profile https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/youtube.force-ssl",
             "state": state,
             "nonce": nonce,
             "access_type": "offline",
@@ -290,7 +292,7 @@ async def _google_callback(code: str, state: str, request: Request):
                                    saved.get("account_id"), saved.get("source_user_id"), info.get("picture"))
     save_oauth_account("google", str(info["sub"]), account_id, info.get("email"), info.get("name"),
                        encrypt_token(token_data.get("access_token")), encrypt_token(token_data.get("refresh_token")),
-                       time.time() + int(token_data.get("expires_in", 3600)))
+                       time.time() + int(token_data.get("expires_in", 3600)), token_data.get("scope", ""))
     return _finish(request, state, account_id)
 
 
@@ -373,14 +375,45 @@ async def google_access_token(account_id: str) -> tuple[str, dict[str, Any]]:
     return access_token, linked
 
 
+def _require_youtube_write_scope(linked: dict[str, Any]) -> None:
+    scopes = set(str(linked.get("scopes") or "").split())
+    if not scopes.intersection({
+        "https://www.googleapis.com/auth/youtube.force-ssl",
+        "https://www.googleapis.com/auth/youtube",
+    }):
+        raise HTTPException(
+            status_code=403,
+            detail="Для лайков и подписок нужно переподключить Google / YouTube и разрешить управление оценками и подписками.",
+        )
+
+
+def _reserve_youtube_call(user_id: str, method: str, cost: int = 1) -> None:
+    from .db import reserve_youtube_api_call
+    from .config import settings
+    try:
+        reserve_youtube_api_call(
+            user_id, method, cost,
+            user_limit=settings.youtube_requests_per_user,
+            shared_units_limit=settings.youtube_daily_shared_units,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
+
+
 @router.get("/api/youtube/subscriptions")
 async def youtube_subscriptions(request: Request, page_token: str | None = None):
     from .security import current_user
+    from .db import upsert_youtube_subscriptions
     user_id = current_user(request)
+    cache_key = f"youtube-subscriptions::{user_id}::{page_token or 'first'}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
     token, linked = await google_access_token(user_id)
     params = {"part": "snippet", "mine": "true", "maxResults": 50}
     if page_token:
         params["pageToken"] = page_token
+    _reserve_youtube_call(user_id, "subscriptions.list", 1)
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.get("https://www.googleapis.com/youtube/v3/subscriptions", params=params,
                                     headers={"Authorization": f"Bearer {token}"})
@@ -391,10 +424,281 @@ async def youtube_subscriptions(request: Request, page_token: str | None = None)
     for row in data.get("items", []):
         snippet = row.get("snippet", {})
         resource = snippet.get("resourceId", {})
-        items.append({"channelId": resource.get("channelId"), "title": snippet.get("title", "Канал"),
+        items.append({"subscriptionId": row.get("id"), "channelId": resource.get("channelId"), "title": snippet.get("title", "Канал"),
                       "description": snippet.get("description", ""),
                       "thumbnail": snippet.get("thumbnails", {}).get("default", {}).get("url", "")})
-    return {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
+    upsert_youtube_subscriptions(user_id, items)
+    payload = {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
+    set_cache(cache_key, payload, 300)
+    return payload
+
+
+@router.get("/api/youtube/subscription-status")
+async def youtube_subscription_status(request: Request, channel_id: str):
+    import re
+    from .security import current_user
+    from .db import upsert_youtube_subscriptions, remove_youtube_subscription
+    if not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID канала.")
+    user_id = current_user(request)
+    cache_key = f"youtube-subscription-status::{user_id}::{channel_id}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    token, _linked = await google_access_token(user_id)
+    _reserve_youtube_call(user_id, "subscriptions.list", 1)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(
+            "https://www.googleapis.com/youtube/v3/subscriptions",
+            params={"part": "snippet", "mine": "true", "forChannelId": channel_id, "maxResults": 1},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json()
+    if response.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось проверить подписку YouTube.")
+    rows = data.get("items", [])
+    if rows:
+        row = rows[0]
+        snippet = row.get("snippet", {})
+        sub = {
+            "subscriptionId": row.get("id"), "channelId": channel_id,
+            "title": snippet.get("title", "Канал"),
+            "thumbnail": snippet.get("thumbnails", {}).get("default", {}).get("url", ""),
+        }
+        upsert_youtube_subscriptions(user_id, [sub])
+        result = {"subscribed": True, "subscription": sub}
+    else:
+        remove_youtube_subscription(user_id, channel_id)
+        result = {"subscribed": False, "subscription": None}
+    set_cache(cache_key, result, 90)
+    return result
+
+
+@router.post("/api/youtube/subscriptions")
+async def youtube_subscribe(request: Request):
+    import re
+    from .security import current_user
+    from .db import upsert_youtube_subscriptions, invalidate_cache_prefix
+    payload = await request.json()
+    channel_id = str(payload.get("channelId", ""))
+    if not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID канала.")
+    user_id = current_user(request)
+    token, linked = await google_access_token(user_id)
+    _require_youtube_write_scope(linked)
+
+    # Always verify against YouTube immediately before inserting. The cached
+    # status endpoint may be a few seconds old if the user subscribed elsewhere.
+    _reserve_youtube_call(user_id, "subscriptions.list", 1)
+    async with httpx.AsyncClient(timeout=20) as client:
+        lookup = await client.get(
+            "https://www.googleapis.com/youtube/v3/subscriptions",
+            params={"part": "snippet", "mine": "true", "forChannelId": channel_id, "maxResults": 1},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        lookup_data = lookup.json()
+    if lookup.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось проверить текущую подписку YouTube.")
+    existing_rows = lookup_data.get("items", [])
+    if existing_rows:
+        row = existing_rows[0]
+        snippet = row.get("snippet", {})
+        existing = {
+            "subscriptionId": row.get("id"), "channelId": channel_id,
+            "title": snippet.get("title", str(payload.get("channelTitle") or "Канал"))[:200],
+            "thumbnail": snippet.get("thumbnails", {}).get("default", {}).get("url", ""),
+        }
+        upsert_youtube_subscriptions(user_id, [existing])
+        invalidate_cache_prefix(f"youtube-subscriptions::{user_id}::")
+        set_cache(f"youtube-subscription-status::{user_id}::{channel_id}", {"subscribed": True, "subscription": existing}, 90)
+        return {"ok": True, "subscribed": True, "alreadySubscribed": True, "subscription": existing}
+
+    _reserve_youtube_call(user_id, "subscriptions.insert", 50)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(
+            "https://www.googleapis.com/youtube/v3/subscriptions",
+            params={"part": "snippet"},
+            json={"snippet": {"resourceId": {"kind": "youtube#channel", "channelId": channel_id}}},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json() if response.content else {}
+    if response.is_error:
+        reason = ""
+        try:
+            reason = data["error"]["errors"][0].get("reason", "")
+        except (KeyError, IndexError, TypeError):
+            pass
+        if reason == "quotaExceeded":
+            raise HTTPException(status_code=429, detail="YouTube исчерпал общую квоту операций. Попробуй позже.")
+        raise HTTPException(status_code=502, detail=data.get("error", {}).get("message", "Не удалось подписаться на канал YouTube."))
+    snippet = data.get("snippet", {})
+    channel = {
+        "subscriptionId": data.get("id"), "channelId": channel_id,
+        "title": snippet.get("title", str(payload.get("channelTitle") or "Канал"))[:200],
+        "thumbnail": snippet.get("thumbnails", {}).get("default", {}).get("url", ""),
+    }
+    upsert_youtube_subscriptions(user_id, [channel])
+    invalidate_cache_prefix(f"youtube-subscriptions::{user_id}::")
+    set_cache(f"youtube-subscription-status::{user_id}::{channel_id}", {"subscribed": True, "subscription": channel}, 90)
+    return {"ok": True, "subscribed": True, "subscription": channel}
+
+
+@router.delete("/api/youtube/subscriptions/{channel_id}")
+async def youtube_unsubscribe(channel_id: str, request: Request):
+    import re
+    from .security import current_user
+    from .db import get_youtube_subscription, remove_youtube_subscription, invalidate_cache_prefix
+    if not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", channel_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID канала.")
+    user_id = current_user(request)
+    token, linked = await google_access_token(user_id)
+    _require_youtube_write_scope(linked)
+
+    # Resolve the actual subscription resource ID; YouTube does not delete by channelId.
+    _reserve_youtube_call(user_id, "subscriptions.list", 1)
+    async with httpx.AsyncClient(timeout=20) as client:
+        lookup = await client.get(
+            "https://www.googleapis.com/youtube/v3/subscriptions",
+            params={"part": "snippet", "mine": "true", "forChannelId": channel_id, "maxResults": 1},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        lookup_data = lookup.json()
+    if lookup.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось проверить подписку YouTube.")
+    rows = lookup_data.get("items", [])
+    if not rows:
+        remove_youtube_subscription(user_id, channel_id)
+        invalidate_cache_prefix(f"youtube-subscriptions::{user_id}::")
+        return {"ok": True, "subscribed": False, "alreadyUnsubscribed": True}
+
+    subscription_id = rows[0].get("id")
+    if not subscription_id:
+        raise HTTPException(status_code=502, detail="YouTube не вернул идентификатор подписки.")
+    _reserve_youtube_call(user_id, "subscriptions.delete", 50)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.delete(
+            "https://www.googleapis.com/youtube/v3/subscriptions",
+            params={"id": subscription_id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    if response.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось отменить подписку YouTube.")
+    remove_youtube_subscription(user_id, channel_id)
+    invalidate_cache_prefix(f"youtube-subscriptions::{user_id}::")
+    set_cache(f"youtube-subscription-status::{user_id}::{channel_id}", {"subscribed": False, "subscription": None}, 90)
+    return {"ok": True, "subscribed": False}
+
+
+@router.get("/api/youtube/rating")
+async def youtube_video_rating(request: Request, video_id: str):
+    import re
+    from .security import current_user
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID видео.")
+    user_id = current_user(request)
+    cache_key = f"youtube-rating::{user_id}::{video_id}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    token, _linked = await google_access_token(user_id)
+    _reserve_youtube_call(user_id, "videos.getRating", 1)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(
+            "https://www.googleapis.com/youtube/v3/videos/getRating", params={"id": video_id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json()
+    if response.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось получить твою оценку видео YouTube.")
+    rating = next((row.get("rating", "none") for row in data.get("items", []) if row.get("videoId") == video_id), "none")
+    result = {"rating": rating if rating in {"like", "dislike"} else "none"}
+    set_cache(cache_key, result, 30)
+    return result
+
+
+@router.post("/api/youtube/rating")
+async def youtube_rate_video(request: Request):
+    import re
+    from .security import current_user
+    from .db import save_recommendation_event, invalidate_cache_prefix
+    payload = await request.json()
+    video_id = str(payload.get("videoId", ""))
+    rating = str(payload.get("rating", ""))
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) or rating not in {"like", "dislike", "none"}:
+        raise HTTPException(status_code=400, detail="Некорректная оценка видео.")
+    user_id = current_user(request)
+    token, linked = await google_access_token(user_id)
+    _require_youtube_write_scope(linked)
+    _reserve_youtube_call(user_id, "videos.rate", 50)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.post(
+            "https://www.googleapis.com/youtube/v3/videos/rate",
+            params={"id": video_id, "rating": rating},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json() if response.content else {}
+    if response.is_error:
+        reason = ""
+        try:
+            reason = data["error"]["errors"][0].get("reason", "")
+        except (KeyError, IndexError, TypeError):
+            pass
+        if reason == "quotaExceeded":
+            raise HTTPException(status_code=429, detail="YouTube исчерпал общую квоту операций. Попробуй позже.")
+        raise HTTPException(status_code=502, detail=data.get("error", {}).get("message", "Не удалось сохранить оценку YouTube."))
+    item = payload.get("video") if isinstance(payload.get("video"), dict) else {}
+    # Store only a small, validated metadata record used by the recommendation
+    # engine; never persist arbitrary client-supplied fields.
+    item = {
+        "videoId": video_id,
+        "title": str(item.get("title") or "Видео")[:300],
+        "description": str(item.get("description") or "")[:1000],
+        "channelTitle": str(item.get("channelTitle") or "Канал YouTube")[:200],
+        "channelId": str(item.get("channelId") or "")[:30],
+        "categoryId": str(item.get("categoryId") or "")[:3],
+        "publishedAt": str(item.get("publishedAt") or "")[:40],
+        "thumbnail": str(item.get("thumbnail") or "")[:1000],
+        "kind": item.get("kind") if item.get("kind") in {"videos", "shorts"} else "videos",
+    }
+    event_type = {"like": "liked", "dislike": "disliked", "none": "rating_removed"}[rating]
+    save_recommendation_event(user_id, event_type, item)
+    invalidate_cache_prefix(f"youtube-ratings::{user_id}::")
+    set_cache(f"youtube-rating::{user_id}::{video_id}", {"rating": rating}, 30)
+    return {"ok": True, "rating": rating}
+
+
+@router.get("/api/youtube/ratings")
+async def youtube_video_ratings(request: Request, ids: str):
+    """Read the current user's ratings for a batch of videos in one API call."""
+    import re
+    from .security import current_user
+    video_ids = list(dict.fromkeys(item for item in ids.split(",") if re.fullmatch(r"[A-Za-z0-9_-]{11}", item)))[:50]
+    if not video_ids:
+        raise HTTPException(status_code=400, detail="Укажи корректные ID видео.")
+    user_id = current_user(request)
+    cache_key = f"youtube-ratings::{user_id}::" + ",".join(sorted(video_ids))
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    token, _linked = await google_access_token(user_id)
+    _reserve_youtube_call(user_id, "videos.getRating", 1)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(
+            "https://www.googleapis.com/youtube/v3/videos/getRating",
+            params={"id": ",".join(video_ids)},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json()
+    if response.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось получить оценки YouTube.")
+    ratings = {
+        str(row.get("videoId")): row.get("rating", "none")
+        for row in data.get("items", [])
+        if row.get("videoId") in video_ids
+    }
+    result = {"ratings": {video_id: ratings.get(video_id, "none") for video_id in video_ids}}
+    set_cache(cache_key, result, 30)
+    return result
 
 
 @router.get("/api/youtube/liked")
@@ -405,6 +709,7 @@ async def youtube_liked(request: Request, page_token: str | None = None):
     params = {"part": "snippet,contentDetails", "myRating": "like", "maxResults": 50}
     if page_token:
         params["pageToken"] = page_token
+    _reserve_youtube_call(user_id, "videos.list", 1)
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.get("https://www.googleapis.com/youtube/v3/videos", params=params,
                                     headers={"Authorization": f"Bearer {token}"})
@@ -430,6 +735,7 @@ async def youtube_playlists(request: Request, page_token: str | None = None):
     params = {"part": "snippet,contentDetails", "mine": "true", "maxResults": 50}
     if page_token:
         params["pageToken"] = page_token
+    _reserve_youtube_call(user_id, "playlists.list", 1)
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.get("https://www.googleapis.com/youtube/v3/playlists", params=params,
                                     headers={"Authorization": f"Bearer {token}"})
@@ -457,6 +763,7 @@ async def youtube_playlist_items(request: Request, playlist_id: str, page_token:
     params = {"part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": 50}
     if page_token:
         params["pageToken"] = page_token
+    _reserve_youtube_call(user_id, "playlistItems.list", 1)
     async with httpx.AsyncClient(timeout=20) as client:
         response = await client.get("https://www.googleapis.com/youtube/v3/playlistItems", params=params,
                                     headers={"Authorization": f"Bearer {token}"})
@@ -492,6 +799,7 @@ async def youtube_my_videos(request: Request, page_token: str | None = None):
 
     try:
         async with httpx.AsyncClient(timeout=20) as client:
+            _reserve_youtube_call(user_id, "channels.list", 1)
             channel_response = await client.get(
                 "https://www.googleapis.com/youtube/v3/channels",
                 params={"part": "snippet,contentDetails", "mine": "true", "maxResults": 1},
@@ -517,6 +825,7 @@ async def youtube_my_videos(request: Request, page_token: str | None = None):
             params = {"part": "snippet,contentDetails", "playlistId": uploads_id, "maxResults": 50}
             if page_token:
                 params["pageToken"] = page_token
+            _reserve_youtube_call(user_id, "playlistItems.list", 1)
             videos_response = await client.get(
                 "https://www.googleapis.com/youtube/v3/playlistItems", params=params, headers=headers
             )
@@ -600,8 +909,13 @@ async def delete_account(request: Request):
                 pass
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        for table in ("favorites", "history", "notes", "watch_later", "account_sessions", "oauth_accounts"):
-            conn.execute(f"DELETE FROM {table} WHERE " + ("user_id=?" if table in {"favorites", "history", "notes", "watch_later"} else "account_id=?"), (account_id,))
+        user_tables = {
+            "favorites", "history", "notes", "watch_later", "youtube_api_usage",
+            "recommendation_events", "recommendation_cursors", "youtube_subscriptions", "search_log", "user_interest_log",
+        }
+        for table in ("favorites", "history", "notes", "watch_later", "youtube_api_usage",
+                      "recommendation_events", "recommendation_cursors", "youtube_subscriptions", "account_sessions", "oauth_accounts"):
+            conn.execute(f"DELETE FROM {table} WHERE " + ("user_id=?" if table in user_tables else "account_id=?"), (account_id,))
         conn.execute("DELETE FROM search_log WHERE user_id=?", (account_id,))
         conn.execute("DELETE FROM user_interest_log WHERE user_id=?", (account_id,))
         conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))

@@ -117,6 +117,7 @@ img { display: block; max-width: 100%; }
   font-weight: 500; font-size: 14px; white-space: nowrap; user-select: none;
   transition: background var(--dur) var(--ease), color var(--dur) var(--ease), transform .1s;
 }
+button.btn { border: 0; font-family: inherit; cursor: pointer; }
 .btn:active { transform: scale(.97); }
 .btn .ic { width: 20px; height: 20px; }
 .btn[disabled] { opacity: .5; pointer-events: none; }
@@ -774,4 +775,27 @@ html[data-theme="light"] .logo-img { filter: invert(1) hue-rotate(180deg) satura
 @media (max-height: 520px) and (max-width: 1000px) {
   :root { --topbar-h: 44px; --bottom-h: 48px; }
   .bn-item span { display: none; }
+}
+
+/* In-app channel pages (keeps the existing VideoHub visual system). */
+.channel-inline-link { color: inherit; text-decoration: none; }
+.channel-inline-link:hover { color: var(--text); text-decoration: underline; }
+.channel-avatar-link { display: inline-flex; flex: 0 0 auto; border-radius: 50%; }
+.row-channel { display: inline-flex; align-items: center; gap: 8px; width: fit-content; margin-top: 8px; }
+.channel-profile { margin: 8px 0 28px; padding: 22px; }
+.channel-profile-top { display: flex; align-items: center; gap: 18px; }
+.channel-profile-avatar { width: 92px; height: 92px; flex: 0 0 92px; border-radius: 50%; object-fit: cover; background: var(--surface-2); }
+.channel-profile-avatar.lettered { display: grid; place-items: center; font-size: 34px; color: var(--text); }
+.channel-profile-copy { min-width: 0; flex: 1; }
+.channel-profile-copy h1 { margin: 0 0 6px; font-size: clamp(20px, 3vw, 28px); }
+.channel-profile-copy p { margin: 0 0 4px; color: var(--text-2); }
+.channel-profile-copy small, .channel-profile-description, .channel-external { color: var(--text-2); }
+.channel-profile-description { margin: 16px 0 0; white-space: pre-wrap; line-height: 1.55; overflow-wrap: anywhere; }
+.channel-external { display: inline-block; margin-top: 14px; font-size: 13px; }
+.channel-video-grid { margin-top: 22px; }
+@media (max-width: 640px) {
+  .channel-profile { padding: 16px; }
+  .channel-profile-top { align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+  .channel-profile-avatar { width: 68px; height: 68px; flex-basis: 68px; }
+  .channel-profile-top .btn { margin-left: 80px; }
 }

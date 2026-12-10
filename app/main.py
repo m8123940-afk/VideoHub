@@ -1,4 +1,5 @@
 import re
+import time
 from typing import Any
 
 import httpx
@@ -22,19 +23,26 @@ from .db import (
     add_watch_later,
     list_watch_later,
     remove_watch_later,
+    reserve_youtube_api_call,
     set_cache,
-    list_search_interests,
     record_search_interest,
+    save_recommendation_event,
+    get_recommendation_signals,
+    get_recently_exposed_video_ids,
+    get_recommendation_cursor,
+    set_recommendation_cursor,
+    get_youtube_quota_status,
 )
 from .security import current_user
 from .auth import router as auth_router
+from .recommendations import build_profile, choose_topic, rank_candidates
 
 BASE_DIR = __import__("pathlib").Path(__file__).resolve().parent
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 app = FastAPI(title="VideoHub API", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 app.include_router(auth_router)
-POLICY_VERSION = "2026-12-03"
+POLICY_VERSION = "2026-12-10"
 
 
 @app.middleware("http")
@@ -73,52 +81,22 @@ async def health() -> dict[str, str]:
 
 @app.get("/api/status")
 async def status(user_id: str = Depends(current_user)) -> dict[str, Any]:
+    quota = get_youtube_quota_status(
+        user_id,
+        user_search_limit=settings.daily_search_limit,
+        user_request_limit=settings.youtube_requests_per_user,
+        project_search_limit=settings.youtube_project_search_limit,
+        shared_units_limit=settings.youtube_daily_shared_units,
+    )
     return {
         "ready": bool(settings.youtube_api_key),
         "searchLimit": settings.daily_search_limit,
+        "requestsPerUser": settings.youtube_requests_per_user,
+        "projectSearchLimit": settings.youtube_project_search_limit,
+        "sharedUnitsLimit": settings.youtube_daily_shared_units,
+        "quota": quota,
         "message": "Поиск подключён" if settings.youtube_api_key else "Добавь YOUTUBE_API_KEY в .env",
     }
-
-
-def _personalize_search_order(items: list[dict[str, Any]], user_id: str, current_query: str) -> list[dict[str, Any]]:
-    """Keep YouTube relevance, but gently prioritize results matching past interests."""
-    from collections import Counter
-    import re as _re
-
-    stop_words = {
-        "the", "and", "for", "with", "this", "that", "from", "что", "как", "это", "для", "или",
-        "видео", "новый", "новая", "новое", "лучший", "лучшие", "официальный", "official",
-        "смотреть", "полная", "версия", "часть", "серия", "выпуск", "на", "по", "из", "про", "в", "и", "а",
-    }
-    interest_terms: Counter[str] = Counter()
-    for phrase in list_search_interests(user_id, limit=8):
-        if phrase.casefold() == current_query.casefold():
-            continue
-        interest_terms.update(word for word in _re.findall(r"[a-zа-яё0-9]{3,}", phrase.lower()) if word not in stop_words)
-    for watched in list_history(user_id, limit=20):
-        title = str(watched.get("title", "")).lower()
-        interest_terms.update(word for word in _re.findall(r"[a-zа-яё0-9]{3,}", title) if word not in stop_words)
-    if not interest_terms:
-        return items
-
-    def score(item: dict[str, Any]) -> int:
-        title = str(item.get("title", "")).lower()
-        channel = str(item.get("channelTitle", "")).lower()
-        description = str(item.get("description", "")).lower()
-        value = 0
-        for term, frequency in interest_terms.most_common(20):
-            weight = min(frequency, 3)
-            if term in title:
-                value += 3 * weight
-            elif term in channel:
-                value += 2 * weight
-            elif term in description:
-                value += weight
-        return value
-
-    indexed = list(enumerate(items))
-    indexed.sort(key=lambda pair: (-score(pair[1]), pair[0]))
-    return [item for _index, item in indexed]
 
 
 @app.get("/api/search")
@@ -136,87 +114,101 @@ async def search_videos(
         raise HTTPException(status_code=400, detail="Введи хотя бы 2 символа.")
     if not page_token:
         record_search_interest(user_id, clean_query)
-    cache_key = f"{kind}::{clean_query.casefold()}::{page_token or 'first'}"
-    cached = get_cache(cache_key)
-    if cached is not None:
-        cached["cached"] = True
-        return cached
 
-    try:
-        remaining = reserve_search(user_id, clean_query, settings.daily_search_limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=429, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=429, detail=str(exc))
+    # Cache only raw shared YouTube candidates. Never cache a user's ranked order
+    # under a project-wide key: ranking is always performed separately per account.
+    cache_key = f"search-candidates::{kind}::{clean_query.casefold()}::{page_token or 'first'}"
+    candidate_payload = get_cache(cache_key)
+    cache_hit = candidate_payload is not None
+    quota: dict[str, int] | None = None
 
-    params: dict[str, Any] = {
-        "part": "snippet",
-        "q": clean_query,
-        "type": "video",
-        "maxResults": 24,
-        "safeSearch": "strict",
-        "key": settings.youtube_api_key,
-    }
-    if kind == "shorts":
-        # YouTube Data API doesn't expose a dedicated Shorts feed. This uses its
-        # short-duration filter as a discovery approximation, not a guarantee.
-        params["videoDuration"] = "short"
-        params["videoEmbeddable"] = "true"
-        params["q"] = clean_query if clean_query else "#Shorts"
-    if page_token:
-        params["pageToken"] = page_token
-
-    try:
-        async with httpx.AsyncClient(timeout=18) as client:
-            response = await client.get("https://www.googleapis.com/youtube/v3/search", params=params)
-        data = response.json()
-    except (httpx.RequestError, ValueError):
-        raise HTTPException(status_code=502, detail="Не удалось связаться с YouTube. Проверь интернет и попробуй ещё раз.")
-
-    if response.is_error or "error" in data:
-        api_message = data.get("error", {}).get("message", "Ошибка YouTube Data API")
-        reason = ""
+    if candidate_payload is None:
         try:
-            reason = data["error"]["errors"][0].get("reason", "")
-        except (KeyError, IndexError, TypeError):
-            pass
-        if reason in {"quotaExceeded", "dailyLimitExceeded"}:
-            raise HTTPException(status_code=429, detail="YouTube исчерпал квоту поиска на сегодня. Лимит сбросится после обновления квоты.")
-        if response.status_code in {400, 403}:
-            raise HTTPException(status_code=502, detail=f"YouTube API отклонил запрос: {api_message}")
-        raise HTTPException(status_code=502, detail=f"Ошибка YouTube: {api_message}")
+            quota = reserve_search(
+                user_id, clean_query, settings.daily_search_limit,
+                settings.youtube_project_search_limit, settings.youtube_requests_per_user,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=429, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=429, detail=str(exc))
 
-    items: list[dict[str, Any]] = []
-    for result in data.get("items", []):
-        video_id = result.get("id", {}).get("videoId")
-        snippet = result.get("snippet", {})
-        if not video_id:
-            continue
-        thumbs = snippet.get("thumbnails", {})
-        thumbnail = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
-        items.append({
-            "videoId": video_id,
-            "title": snippet.get("title", "Без названия"),
-            "description": snippet.get("description", ""),
-            "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
-            "channelId": snippet.get("channelId", ""),
-            "publishedAt": snippet.get("publishedAt", ""),
-            "thumbnail": thumbnail,
-            "kind": kind,
-        })
+        params: dict[str, Any] = {
+            "part": "snippet", "q": clean_query, "type": "video", "maxResults": 24,
+            "safeSearch": "strict", "key": settings.youtube_api_key,
+        }
+        if kind == "shorts":
+            # The API has no Shorts-only filter; this remains an approximation.
+            params["videoDuration"] = "short"
+            params["videoEmbeddable"] = "true"
+        if page_token:
+            params["pageToken"] = page_token
 
-    items = _personalize_search_order(items, user_id, clean_query)
-    payload = {
-        "items": items,
-        "nextPageToken": data.get("nextPageToken"),
-        "cached": False,
-        "remainingAppSearches": remaining,
-        "source": "YouTube",
+        try:
+            async with httpx.AsyncClient(timeout=18) as client:
+                response = await client.get("https://www.googleapis.com/youtube/v3/search", params=params)
+            data = response.json()
+        except (httpx.RequestError, ValueError):
+            raise HTTPException(status_code=502, detail="Не удалось связаться с YouTube. Проверь интернет и попробуй ещё раз.")
+
+        if response.is_error or "error" in data:
+            api_message = data.get("error", {}).get("message", "Ошибка YouTube Data API")
+            reason = ""
+            try:
+                reason = data["error"]["errors"][0].get("reason", "")
+            except (KeyError, IndexError, TypeError):
+                pass
+            if reason in {"quotaExceeded", "dailyLimitExceeded"}:
+                raise HTTPException(status_code=429, detail="YouTube исчерпал общую квоту поиска проекта. Лимит Google общий для всего приложения.")
+            if response.status_code in {400, 403}:
+                raise HTTPException(status_code=502, detail=f"YouTube API отклонил запрос: {api_message}")
+            raise HTTPException(status_code=502, detail=f"Ошибка YouTube: {api_message}")
+
+        items: list[dict[str, Any]] = []
+        for result in data.get("items", []):
+            video_id = result.get("id", {}).get("videoId")
+            snippet = result.get("snippet", {})
+            if not video_id:
+                continue
+            thumbs = snippet.get("thumbnails", {})
+            thumbnail = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
+            items.append({
+                "videoId": video_id, "title": snippet.get("title", "Без названия"),
+                "description": snippet.get("description", ""),
+                "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
+                "channelId": snippet.get("channelId", ""),
+                "categoryId": snippet.get("categoryId", ""),
+                "publishedAt": snippet.get("publishedAt", ""),
+                "thumbnail": thumbnail, "kind": kind,
+            })
+        candidate_payload = {"items": items, "nextPageToken": data.get("nextPageToken")}
+        set_cache(cache_key, candidate_payload, max(settings.cache_ttl_seconds, 900))
+
+    signals = get_recommendation_signals(user_id)
+    ranked_items = rank_candidates(
+        candidate_payload.get("items", []), signals,
+        seen_ids=get_recently_exposed_video_ids(user_id, days=7),
+        limit=24,
+        seed=f"search:{user_id}:{time.time_ns()}:{clean_query.casefold()}:{page_token or 'first'}",
+    )
+    quota_status = get_youtube_quota_status(
+        user_id,
+        user_search_limit=settings.daily_search_limit,
+        user_request_limit=settings.youtube_requests_per_user,
+        project_search_limit=settings.youtube_project_search_limit,
+        shared_units_limit=settings.youtube_daily_shared_units,
+    )
+    return {
+        "items": ranked_items,
+        "nextPageToken": candidate_payload.get("nextPageToken"),
+        "cached": cache_hit,
+        "remainingAppSearches": quota_status["remainingUserSearches"],
+        "remainingUserRequests": quota_status["remainingUserRequests"],
+        "remainingProjectSearches": quota_status["remainingProjectSearches"],
+        "source": "YouTube · персональная сортировка VideoHub",
         "kind": kind,
         "notice": "Короткие ролики до 4 минут; не каждый результат обязательно является Shorts." if kind == "shorts" else None,
     }
-    set_cache(cache_key, payload, settings.cache_ttl_seconds)
-    return payload
 
 
 class VideoPayload(BaseModel):
@@ -224,6 +216,8 @@ class VideoPayload(BaseModel):
     title: str = Field(default="Видео", max_length=300)
     description: str = Field(default="", max_length=1000)
     channelTitle: str = Field(default="Канал YouTube", max_length=200)
+    channelId: str = Field(default="", max_length=30)
+    categoryId: str = Field(default="", max_length=3)
     publishedAt: str = Field(default="", max_length=40)
     thumbnail: str = Field(default="", max_length=1000)
     kind: str = Field(default="videos", pattern="^(videos|shorts)$")
@@ -233,6 +227,21 @@ class VideoPayload(BaseModel):
         if not VIDEO_ID_RE.fullmatch(data["videoId"]):
             raise HTTPException(status_code=400, detail="Некорректный ID видео.")
         return data
+
+
+class VideoEventPayload(BaseModel):
+    eventType: str = Field(pattern="^(impression|open|watch_progress|completed|skipped|liked|disliked|not_interested)$")
+    video: VideoPayload
+    watchSeconds: float = Field(default=0, ge=0, le=86400)
+    durationSeconds: float = Field(default=0, ge=0, le=86400)
+
+
+@app.post("/api/events")
+async def recommendation_event(payload: VideoEventPayload, user_id: str = Depends(current_user)) -> dict[str, bool]:
+    save_recommendation_event(
+        user_id, payload.eventType, payload.video.checked(), payload.watchSeconds, payload.durationSeconds,
+    )
+    return {"ok": True}
 
 
 @app.get("/api/history")
@@ -313,9 +322,13 @@ CHANNEL_ID_RE = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
 CATEGORY_RE = re.compile(r"^\d{1,3}$")
 
 
-async def _youtube_get(endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
+async def _youtube_get(endpoint: str, params: dict[str, Any], user_id: str) -> dict[str, Any]:
     if not settings.youtube_api_key:
         raise HTTPException(status_code=503, detail="Добавь YOUTUBE_API_KEY в файл .env.")
+    try:
+        reserve_youtube_api_call(user_id, f"{endpoint}.list", quota_cost=1)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc))
     try:
         async with httpx.AsyncClient(timeout=18) as client:
             response = await client.get(f"https://www.googleapis.com/youtube/v3/{endpoint}",
@@ -349,6 +362,7 @@ def _video_row(row: dict[str, Any]) -> dict[str, Any]:
         "description": snippet.get("description", ""),
         "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
         "channelId": snippet.get("channelId", ""),
+        "categoryId": snippet.get("categoryId", ""),
         "publishedAt": snippet.get("publishedAt", ""),
         "thumbnail": _thumb(snippet),
         "duration": row.get("contentDetails", {}).get("duration", ""),
@@ -379,7 +393,7 @@ async def trending(
     if page_token:
         params["pageToken"] = page_token
     try:
-        data = await _youtube_get("videos", params)
+        data = await _youtube_get("videos", params, user_id)
     except HTTPException as exc:
         if exc.status_code in {404, 502} and category:
             # The chart isn't available for every category in every region.
@@ -397,84 +411,288 @@ async def recommendations(
     page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
     user_id: str = Depends(current_user),
 ) -> dict[str, Any]:
-    """Personalized search-based feed using the user's own searches and watch history."""
-    from collections import Counter
-    import re as _re
-
+    """Build a per-user feed from shared YouTube candidates and local behavior signals."""
     chosen_topic = " ".join((topic or "").split()).strip()
     if chosen_topic and not page_token:
         record_search_interest(user_id, chosen_topic)
+
+    signals = get_recommendation_signals(user_id)
+    profile = build_profile(signals)
     if not chosen_topic:
-        interests = list_search_interests(user_id, limit=1)
-        if interests:
-            chosen_topic = interests[0]
-        else:
-            # A first-time user has no query history yet. Learn from watched video titles.
-            stop_words = {
-                "the", "and", "for", "with", "this", "that", "from", "что", "как", "это", "для", "или",
-                "видео", "новый", "новая", "новое", "лучший", "лучшие", "официальный", "official",
-                "смотреть", "полная", "версия", "часть", "серия", "выпуск", "на", "по", "из", "про", "в", "и", "а",
-            }
-            words: Counter[str] = Counter()
-            for watched in list_history(user_id, limit=30):
-                title = str(watched.get("title", "")).lower()
-                for word in _re.findall(r"[a-zа-яё0-9]{3,}", title):
-                    if word not in stop_words:
-                        words[word] += 1
-            chosen_topic = " ".join(word for word, _ in words.most_common(3))
-
-    if len(chosen_topic) < 2:
-        fallback = await trending(category=None, page_token=None, user_id=user_id)
-        fallback["personalized"] = False
-        fallback["interest"] = None
-        return fallback
-
+        chosen_topic = choose_topic(signals, profile)
     chosen_topic = chosen_topic[:100]
-    cache_key = f"recommendations::{chosen_topic.casefold()}::{page_token or 'first'}"
-    cached = get_cache(cache_key)
-    if cached is not None:
-        cached["cached"] = True
-        return cached
+    cursor_scope = chosen_topic.casefold() if len(chosen_topic) >= 2 else "__trending__"
+    # A per-account cursor moves to later YouTube pages on a fresh home visit.
+    # An explicit pageToken from the UI takes precedence while loading more.
+    effective_page_token = page_token or get_recommendation_cursor(user_id, cursor_scope)
+    cursor_advance_allowed = False
 
-    try:
-        remaining = reserve_search(user_id, chosen_topic, settings.daily_search_limit)
-    except ValueError as exc:
-        raise HTTPException(status_code=429, detail=str(exc))
-    except RuntimeError as exc:
-        raise HTTPException(status_code=429, detail=str(exc))
+    candidates: list[dict[str, Any]] = []
+    next_page_token = None
+    search_cached = False
+    quota_notice = None
+    candidate_payload = None
+    # Exposure history is consulted before candidate discovery so a refresh can
+    # automatically move to the next cached search pages when the first page is
+    # mostly exhausted for this user.
+    seen_ids = get_recently_exposed_video_ids(user_id, days=4)
 
-    params: dict[str, Any] = {
-        "part": "snippet", "q": chosen_topic, "type": "video", "maxResults": 24,
-        "safeSearch": "strict", "order": "relevance",
-    }
-    if page_token:
-        params["pageToken"] = page_token
+    # Search candidates are cached without any user-specific ranking. This shares
+    # expensive discovery results safely while each account receives its own ranking.
+    if len(chosen_topic) >= 2 and settings.youtube_api_key:
+        candidate_key = f"recommendation-candidates::{chosen_topic.casefold()}::{effective_page_token or 'first'}"
+        candidate_payload = get_cache(candidate_key)
+        if candidate_payload is not None:
+            search_cached = True
+        else:
+            try:
+                quota = reserve_search(
+                    user_id, chosen_topic, settings.daily_search_limit,
+                    settings.youtube_project_search_limit, settings.youtube_requests_per_user,
+                )
+                params: dict[str, Any] = {
+                    "part": "snippet", "q": chosen_topic, "type": "video", "maxResults": 24,
+                    "safeSearch": "strict", "order": "relevance",
+                }
+                if effective_page_token:
+                    params["pageToken"] = effective_page_token
+                async with httpx.AsyncClient(timeout=18) as client:
+                    response = await client.get("https://www.googleapis.com/youtube/v3/search", params={
+                        **params, "key": settings.youtube_api_key,
+                    })
+                data = response.json()
+                if response.is_error or "error" in data:
+                    reason = ""
+                    try:
+                        reason = data["error"]["errors"][0].get("reason", "")
+                    except (KeyError, IndexError, TypeError):
+                        pass
+                    if reason in {"quotaExceeded", "dailyLimitExceeded"}:
+                        quota_notice = "YouTube исчерпал общую квоту поиска проекта. Пока показываем доступные рекомендации из кэша и подписок."
+                    else:
+                        detail = data.get("error", {}).get("message", "Ошибка YouTube Data API")
+                        raise HTTPException(status_code=502, detail=f"YouTube API: {detail}")
+                else:
+                    items = []
+                    for result in data.get("items", []):
+                        video_id = result.get("id", {}).get("videoId")
+                        snippet = result.get("snippet", {})
+                        if not video_id:
+                            continue
+                        thumbs = snippet.get("thumbnails", {})
+                        thumbnail = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
+                        items.append({
+                            "videoId": video_id,
+                            "title": snippet.get("title", "Без названия"),
+                            "description": snippet.get("description", ""),
+                            "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
+                            "channelId": snippet.get("channelId", ""),
+                            "categoryId": snippet.get("categoryId", ""),
+                            "publishedAt": snippet.get("publishedAt", ""),
+                            "thumbnail": thumbnail,
+                            "kind": "videos",
+                        })
+                    candidate_payload = {"items": items, "nextPageToken": data.get("nextPageToken")}
+                    set_cache(candidate_key, candidate_payload, max(settings.cache_ttl_seconds, 900))
+            except ValueError as exc:
+                raise HTTPException(status_code=429, detail=str(exc))
+            except RuntimeError as exc:
+                quota_notice = str(exc)
+            except (httpx.RequestError, ValueError):
+                quota_notice = "Не удалось обновить поиск YouTube; используем доступные источники."
+        if candidate_payload:
+            cursor_advance_allowed = True
+            candidates.extend(candidate_payload.get("items", []))
+            next_page_token = candidate_payload.get("nextPageToken")
+
+            # Refresh rotation: if most first-page results were already shown,
+            # add cached next pages until there are enough fresh candidates.
+            # At most three search pages are considered per homepage load.
+            page_payload = candidate_payload
+            page_count = 1
+            while (not page_token and page_count < 3 and page_payload.get("nextPageToken")
+                   and len({str(x.get("videoId")) for x in candidates if x.get("videoId") and str(x.get("videoId")) not in seen_ids}) < 18):
+                following_token = str(page_payload["nextPageToken"])
+                page_key = f"recommendation-candidates::{chosen_topic.casefold()}::{following_token}"
+                following_payload = get_cache(page_key)
+                if following_payload is None:
+                    try:
+                        reserve_search(
+                            user_id, chosen_topic, settings.daily_search_limit,
+                            settings.youtube_project_search_limit, settings.youtube_requests_per_user,
+                        )
+                    except (ValueError, RuntimeError) as exc:
+                        quota_notice = quota_notice or str(exc)
+                        break
+                    page_params = {
+                        "part": "snippet", "q": chosen_topic, "type": "video", "maxResults": 24,
+                        "safeSearch": "strict", "order": "relevance", "pageToken": following_token,
+                    }
+                    try:
+                        async with httpx.AsyncClient(timeout=18) as client:
+                            page_response = await client.get(
+                                "https://www.googleapis.com/youtube/v3/search",
+                                params={**page_params, "key": settings.youtube_api_key},
+                            )
+                        page_data = page_response.json()
+                    except (httpx.RequestError, ValueError):
+                        quota_notice = quota_notice or "Не удалось загрузить следующую подборку YouTube."
+                        break
+                    if page_response.is_error or "error" in page_data:
+                        quota_notice = quota_notice or "YouTube не дал следующую страницу результатов."
+                        break
+                    page_items = []
+                    for result in page_data.get("items", []):
+                        video_id = result.get("id", {}).get("videoId")
+                        snippet = result.get("snippet", {})
+                        if not video_id:
+                            continue
+                        thumbs = snippet.get("thumbnails", {})
+                        thumbnail = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
+                        page_items.append({
+                            "videoId": video_id, "title": snippet.get("title", "Без названия"),
+                            "description": snippet.get("description", ""),
+                            "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
+                            "channelId": snippet.get("channelId", ""),
+                            "categoryId": snippet.get("categoryId", ""),
+                            "publishedAt": snippet.get("publishedAt", ""),
+                            "thumbnail": thumbnail, "kind": "videos",
+                        })
+                    following_payload = {"items": page_items, "nextPageToken": page_data.get("nextPageToken")}
+                    set_cache(page_key, following_payload, max(settings.cache_ttl_seconds, 900))
+                candidates.extend(following_payload.get("items", []))
+                page_payload = following_payload
+                next_page_token = page_payload.get("nextPageToken")
+                page_count += 1
+
+    # A shared trending shelf adds exploration candidates. For cold-start users,
+    # keep a private pagination cursor so every home refresh advances to new pages.
     try:
-        data = await _youtube_get("search", params)
+        trending_start_token = effective_page_token if not chosen_topic else None
+        trending_payload = await trending(category=None, page_token=trending_start_token, user_id=user_id)
+        candidates.extend(trending_payload.get("items", []))
+        if not chosen_topic:
+            cursor_advance_allowed = True
+            next_page_token = trending_payload.get("nextPageToken")
+            page_payload = trending_payload
+            page_count = 1
+            fresh_count = len({str(x.get("videoId")) for x in candidates
+                               if x.get("videoId") and str(x.get("videoId")) not in seen_ids})
+            while (not page_token and page_count < 3 and page_payload.get("nextPageToken") and fresh_count < 18):
+                try:
+                    more_trending = await trending(
+                        category=None, page_token=page_payload["nextPageToken"], user_id=user_id
+                    )
+                except HTTPException as exc:
+                    quota_notice = quota_notice or str(exc.detail)
+                    break
+                candidates.extend(more_trending.get("items", []))
+                page_payload = more_trending
+                next_page_token = page_payload.get("nextPageToken")
+                fresh_count = len({str(x.get("videoId")) for x in candidates
+                                   if x.get("videoId") and str(x.get("videoId")) not in seen_ids})
+                page_count += 1
     except HTTPException as exc:
-        if exc.detail in {"quotaExceeded", "dailyLimitExceeded"}:
-            raise HTTPException(status_code=429, detail="YouTube исчерпал дневную квоту поиска. Для её увеличения нужно одобрение Google.")
-        raise
-    items = []
-    for result in data.get("items", []):
-        video_id = result.get("id", {}).get("videoId")
-        snippet = result.get("snippet", {})
-        if not video_id:
-            continue
-        thumbs = snippet.get("thumbnails", {})
-        thumbnail = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
-        items.append({
-            "videoId": video_id, "title": snippet.get("title", "Без названия"),
-            "description": snippet.get("description", ""),
-            "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
-            "channelId": snippet.get("channelId", ""),
-            "publishedAt": snippet.get("publishedAt", ""),
-            "thumbnail": thumbnail, "kind": "videos",
-        })
-    payload = {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube",
-               "personalized": True, "interest": chosen_topic, "remainingAppSearches": remaining}
-    set_cache(cache_key, payload, max(settings.cache_ttl_seconds, 1800))
-    return payload
+        quota_notice = quota_notice or str(exc.detail)
+
+    if cursor_advance_allowed:
+        set_recommendation_cursor(user_id, cursor_scope, next_page_token)
+
+    # Include recent uploads from a small rotating sample of the user's subscribed
+    # channels. Public playlist results are cached per channel and shared safely.
+    subscription_rows = signals.get("subscriptions", [])
+    if subscription_rows:
+        import random as _random
+        sample_seed = f"{user_id}:{int(time.time() // 900)}"
+        sample_rng = _random.Random(sample_seed)
+        chosen_subs = list(subscription_rows)
+        sample_rng.shuffle(chosen_subs)
+        chosen_subs = chosen_subs[:3]
+        channel_ids = [str(row.get("channel_id")) for row in chosen_subs if row.get("channel_id")]
+        uploads_map: dict[str, str] = {}
+        missing_channels = []
+        for channel_id in channel_ids:
+            cached_uploads = get_cache(f"uploads-playlist::{channel_id}")
+            if cached_uploads and cached_uploads.get("playlistId"):
+                uploads_map[channel_id] = cached_uploads["playlistId"]
+            else:
+                missing_channels.append(channel_id)
+        if missing_channels:
+            try:
+                channel_data = await _youtube_get(
+                    "channels", {"part": "contentDetails", "id": ",".join(missing_channels)}, user_id
+                )
+                for row in channel_data.get("items", []):
+                    channel_id = row.get("id")
+                    playlist_id = row.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+                    if channel_id and playlist_id:
+                        uploads_map[channel_id] = playlist_id
+                        set_cache(f"uploads-playlist::{channel_id}", {"playlistId": playlist_id}, 86400)
+            except HTTPException as exc:
+                quota_notice = quota_notice or str(exc.detail)
+        for channel_id, playlist_id in uploads_map.items():
+            upload_key = f"subscription-uploads::{playlist_id}"
+            upload_payload = get_cache(upload_key)
+            if upload_payload is None:
+                try:
+                    upload_payload = await _youtube_get("playlistItems", {
+                        "part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": 10,
+                    }, user_id)
+                    set_cache(upload_key, upload_payload, 900)
+                except HTTPException as exc:
+                    quota_notice = quota_notice or str(exc.detail)
+                    continue
+            for row in upload_payload.get("items", []):
+                snippet = row.get("snippet", {})
+                video_id = row.get("contentDetails", {}).get("videoId") or snippet.get("resourceId", {}).get("videoId")
+                if not video_id:
+                    continue
+                thumbs = snippet.get("thumbnails", {})
+                thumbnail = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
+                candidates.append({
+                    "videoId": video_id, "title": snippet.get("title", "Видео"),
+                    "description": snippet.get("description", ""),
+                    "channelTitle": snippet.get("channelTitle", "Канал YouTube"),
+                    "channelId": snippet.get("channelId", channel_id),
+                    "publishedAt": snippet.get("publishedAt", ""), "thumbnail": thumbnail, "kind": "videos",
+                })
+
+    # Enrich candidates in one batched videos.list call (50 IDs max), then rank
+    # locally. The metadata cache makes this cheap on repeated opens.
+    unique_ids = list(dict.fromkeys(str(item.get("videoId")) for item in candidates if item.get("videoId")))[:50]
+    if unique_ids:
+        video_key = "recommendation-video-details::" + ",".join(sorted(unique_ids))
+        detail_payload = get_cache(video_key)
+        if detail_payload is None:
+            try:
+                detail_payload = await _youtube_get("videos", {
+                    "part": "snippet,statistics,contentDetails", "id": ",".join(unique_ids), "hl": "ru",
+                }, user_id)
+                detail_payload = {"items": [_video_row(row) for row in detail_payload.get("items", [])]}
+                set_cache(video_key, detail_payload, 1800)
+            except HTTPException as exc:
+                quota_notice = quota_notice or str(exc.detail)
+        if detail_payload:
+            detail_map = {item.get("videoId"): item for item in detail_payload.get("items", [])}
+            candidates = [{**item, **{k: v for k, v in detail_map.get(item.get("videoId"), {}).items() if v not in (None, "")}}
+                          for item in candidates]
+
+    ranked = rank_candidates(
+        candidates, signals, seen_ids=seen_ids, limit=24,
+        seed=f"{user_id}:{time.time_ns()}:{chosen_topic}",
+    )
+    for item in ranked:
+        save_recommendation_event(user_id, "impression", item)
+
+    return {
+        "items": ranked,
+        "nextPageToken": next_page_token,
+        "source": "VideoHub personalized ranking",
+        "personalized": bool(profile["hasSignals"]),
+        "interest": chosen_topic or None,
+        "cachedCandidates": search_cached,
+        "notice": quota_notice,
+    }
 
 
 @app.get("/api/videos")
@@ -486,10 +704,78 @@ async def video_details(ids: str = Query(min_length=11, max_length=600), user_id
     cached = get_cache(cache_key)
     if cached is not None:
         return cached
-    data = await _youtube_get("videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(id_list), "hl": "ru"})
+    data = await _youtube_get("videos", {"part": "snippet,statistics,contentDetails", "id": ",".join(id_list), "hl": "ru"}, user_id)
     payload = {"items": [_video_row(r) for r in data.get("items", [])], "source": "YouTube"}
     set_cache(cache_key, payload, settings.cache_ttl_seconds)
     return payload
+
+
+@app.get("/api/channel/{channel_id}")
+async def channel_page_data(
+    channel_id: str,
+    page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
+    user_id: str = Depends(current_user),
+) -> dict[str, Any]:
+    """Public channel profile and uploads, with shared cache and per-user quota accounting."""
+    if not CHANNEL_ID_RE.fullmatch(channel_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID канала.")
+    profile_key = f"channel-profile-v2::{channel_id}"
+    profile = get_cache(profile_key)
+    if profile is None:
+        data = await _youtube_get("channels", {
+            "part": "snippet,statistics,contentDetails", "id": channel_id,
+        }, user_id)
+        rows = data.get("items", [])
+        if not rows:
+            raise HTTPException(status_code=404, detail="Канал не найден или его данные недоступны.")
+        row = rows[0]
+        snippet = row.get("snippet", {})
+        stats = row.get("statistics", {})
+        thumbnails = snippet.get("thumbnails", {})
+        profile = {
+            "channelId": row.get("id"),
+            "title": snippet.get("title", "Канал YouTube"),
+            "description": snippet.get("description", ""),
+            "handle": snippet.get("customUrl", ""),
+            "thumbnail": (thumbnails.get("high") or thumbnails.get("medium") or thumbnails.get("default") or {}).get("url", ""),
+            "subscriberCount": None if stats.get("hiddenSubscriberCount") else stats.get("subscriberCount"),
+            "uploadsPlaylistId": row.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads"),
+        }
+        set_cache(profile_key, profile, 3600)
+
+    playlist_id = profile.get("uploadsPlaylistId")
+    if not playlist_id:
+        return {"channel": profile, "items": [], "nextPageToken": None}
+    videos_key = f"channel-uploads-v2::{playlist_id}::{page_token or 'first'}"
+    cached = get_cache(videos_key)
+    if cached is not None:
+        return {"channel": profile, **cached}
+    params: dict[str, Any] = {"part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": 24}
+    if page_token:
+        params["pageToken"] = page_token
+    data = await _youtube_get("playlistItems", params, user_id)
+    items = []
+    for row in data.get("items", []):
+        snippet = row.get("snippet", {})
+        content = row.get("contentDetails", {})
+        video_id = content.get("videoId") or snippet.get("resourceId", {}).get("videoId")
+        if not video_id:
+            continue
+        thumbnails = snippet.get("thumbnails", {})
+        thumb = (thumbnails.get("high") or thumbnails.get("medium") or thumbnails.get("default") or {}).get("url", "")
+        items.append({
+            "videoId": video_id,
+            "title": snippet.get("title", "Видео"),
+            "description": snippet.get("description", ""),
+            "channelTitle": profile.get("title", "Канал YouTube"),
+            "channelId": channel_id,
+            "publishedAt": content.get("videoPublishedAt") or snippet.get("publishedAt", ""),
+            "thumbnail": thumb,
+            "kind": "videos",
+        })
+    payload = {"items": items, "nextPageToken": data.get("nextPageToken")}
+    set_cache(videos_key, payload, 900)
+    return {"channel": profile, **payload}
 
 
 @app.get("/api/channels")
@@ -501,7 +787,7 @@ async def channel_details(ids: str = Query(min_length=24, max_length=1300), user
     cached = get_cache(cache_key)
     if cached is not None:
         return cached
-    data = await _youtube_get("channels", {"part": "snippet,statistics", "id": ",".join(id_list)})
+    data = await _youtube_get("channels", {"part": "snippet,statistics", "id": ",".join(id_list)}, user_id)
     items = []
     for row in data.get("items", []):
         snippet = row.get("snippet", {})
@@ -537,7 +823,7 @@ async def comments(
     if page_token:
         params["pageToken"] = page_token
     try:
-        data = await _youtube_get("commentThreads", params)
+        data = await _youtube_get("commentThreads", params, user_id)
     except HTTPException as exc:
         if exc.detail in {"commentsDisabled", "videoNotFound", "forbidden"} or exc.status_code == 404:
             return {"items": [], "nextPageToken": None, "disabled": True, "source": "YouTube"}

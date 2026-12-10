@@ -7,3 +7,4 @@ pydantic>=2.8,<3.0
 PyJWT[crypto]>=2.9,<3.0
 cryptography>=42,<47
 python-multipart>=0.0.9,<1.0
+tzdata>=2024.1

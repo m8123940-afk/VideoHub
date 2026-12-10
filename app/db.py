@@ -1,8 +1,10 @@
 import json
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .config import settings
 
@@ -44,6 +46,48 @@ def init_db() -> None:
                 cache_key TEXT PRIMARY KEY,
                 payload TEXT NOT NULL,
                 expires_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS youtube_api_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                method TEXT NOT NULL,
+                bucket TEXT NOT NULL,
+                quota_cost INTEGER NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_youtube_usage_user_time
+                ON youtube_api_usage(user_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_youtube_usage_bucket_time
+                ON youtube_api_usage(bucket, created_at);
+            CREATE TABLE IF NOT EXISTS recommendation_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                item_json TEXT NOT NULL,
+                watch_seconds REAL NOT NULL DEFAULT 0,
+                duration_seconds REAL NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_reco_events_user_time
+                ON recommendation_events(user_id, created_at);
+            CREATE INDEX IF NOT EXISTS idx_reco_events_user_video
+                ON recommendation_events(user_id, video_id, created_at);
+            CREATE TABLE IF NOT EXISTS recommendation_cursors (
+                user_id TEXT NOT NULL,
+                topic_key TEXT NOT NULL,
+                next_page_token TEXT,
+                updated_at REAL NOT NULL,
+                PRIMARY KEY(user_id, topic_key)
+            );
+            CREATE TABLE IF NOT EXISTS youtube_subscriptions (
+                user_id TEXT NOT NULL,
+                channel_id TEXT NOT NULL,
+                subscription_id TEXT,
+                title TEXT NOT NULL DEFAULT '',
+                thumbnail TEXT NOT NULL DEFAULT '',
+                updated_at REAL NOT NULL,
+                PRIMARY KEY(user_id, channel_id)
             );
             CREATE TABLE IF NOT EXISTS favorites (
                 user_id TEXT NOT NULL,
@@ -101,6 +145,7 @@ def init_db() -> None:
                 access_token_enc TEXT,
                 refresh_token_enc TEXT,
                 token_expires_at REAL,
+                scopes TEXT NOT NULL DEFAULT '',
                 updated_at REAL NOT NULL,
                 PRIMARY KEY(provider, subject),
                 FOREIGN KEY(account_id) REFERENCES accounts(id) ON DELETE CASCADE
@@ -126,6 +171,9 @@ def init_db() -> None:
         account_columns = {row[1] for row in conn.execute("PRAGMA table_info(accounts)").fetchall()}
         if "avatar_url" not in account_columns:
             conn.execute("ALTER TABLE accounts ADD COLUMN avatar_url TEXT")
+        oauth_columns = {row[1] for row in conn.execute("PRAGMA table_info(oauth_accounts)").fetchall()}
+        if "scopes" not in oauth_columns:
+            conn.execute("ALTER TABLE oauth_accounts ADD COLUMN scopes TEXT NOT NULL DEFAULT ''")
         # Backfill old searches into the separate interest history once. Quota accounting
         # continues to use search_log only, while cached searches can also be remembered.
         migrated = conn.execute("SELECT 1 FROM app_migrations WHERE version='user_interest_log_v1'").fetchone()
@@ -159,9 +207,69 @@ def set_cache(cache_key: str, payload: dict[str, Any], ttl: int) -> None:
         )
 
 
-def reserve_search(user_id: str, query: str, limit: int) -> int:
-    """Record a real API request, enforcing a conservative rolling 24h cap."""
+def invalidate_cache_prefix(prefix: str) -> None:
+    """Remove cached variants sharing a key prefix after a user changes YouTube state."""
+    if not prefix:
+        return
+    with connect() as conn:
+        conn.execute(
+            "DELETE FROM video_cache WHERE substr(cache_key,1,?)=?",
+            (len(prefix), prefix),
+        )
+
+
+def _youtube_day_start() -> float:
+    """YouTube daily quota resets at midnight Pacific Time."""
+    now = datetime.now(ZoneInfo("America/Los_Angeles"))
+    return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def reserve_youtube_api_call(
+    user_id: str,
+    method: str,
+    quota_cost: int = 1,
+    *,
+    user_limit: int | None = None,
+    shared_units_limit: int | None = None,
+) -> int:
+    """Atomically reserve one non-search YouTube API call and its project units."""
+    user_limit = user_limit or settings.youtube_requests_per_user
+    shared_units_limit = shared_units_limit or settings.youtube_daily_shared_units
     now = time.time()
+    day_start = _youtube_day_start()
+    with connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        user_calls = int(conn.execute(
+            "SELECT COUNT(*) FROM youtube_api_usage WHERE user_id=? AND created_at>=?",
+            (user_id, day_start),
+        ).fetchone()[0])
+        if user_calls >= user_limit:
+            raise RuntimeError(f"Достигнут личный лимит YouTube API: {user_limit} запросов за сутки.")
+        shared_used = int(conn.execute(
+            "SELECT COALESCE(SUM(quota_cost),0) FROM youtube_api_usage WHERE bucket='shared' AND created_at>=?",
+            (day_start,),
+        ).fetchone()[0])
+        if shared_used + quota_cost > shared_units_limit:
+            raise RuntimeError("Исчерпана общая дневная квота YouTube API проекта. Она общая для всех пользователей.")
+        conn.execute(
+            "INSERT INTO youtube_api_usage(user_id,method,bucket,quota_cost,created_at) VALUES(?,?,?,?,?)",
+            (user_id, method, "shared", quota_cost, now),
+        )
+        return max(0, user_limit - user_calls - 1)
+
+
+def reserve_search(
+    user_id: str,
+    query: str,
+    user_search_limit: int,
+    project_search_limit: int | None = None,
+    user_request_limit: int | None = None,
+) -> dict[str, int]:
+    """Reserve search.list against both per-user and Google-project daily buckets."""
+    project_search_limit = project_search_limit or settings.youtube_project_search_limit
+    user_request_limit = user_request_limit or settings.youtube_requests_per_user
+    now = time.time()
+    day_start = _youtube_day_start()
     with connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
         last_user = conn.execute(
@@ -170,17 +278,188 @@ def reserve_search(user_id: str, query: str, limit: int) -> int:
         ).fetchone()
         if last_user and now - float(last_user["created_at"]) < 2:
             raise ValueError("Подожди пару секунд перед следующим поиском.")
-        total = conn.execute(
-            "SELECT COUNT(*) AS n FROM search_log WHERE created_at>?",
-            (now - 86400,),
-        ).fetchone()["n"]
-        if int(total) >= limit:
-            raise RuntimeError("Достигнут дневной лимит поиска приложения. Попробуй позже.")
+        user_searches = int(conn.execute(
+            "SELECT COUNT(*) FROM search_log WHERE user_id=? AND created_at>=?",
+            (user_id, day_start),
+        ).fetchone()[0])
+        if user_searches >= user_search_limit:
+            raise RuntimeError(f"Ты достиг личного лимита поиска: {user_search_limit} запросов в сутки.")
+        project_searches = int(conn.execute(
+            "SELECT COUNT(*) FROM youtube_api_usage WHERE bucket='search' AND created_at>=?",
+            (day_start,),
+        ).fetchone()[0])
+        if project_searches >= project_search_limit:
+            raise RuntimeError(
+                "Исчерпана общая квота поиска YouTube: лимит проекта действует на всех пользователей. "
+                "Для увеличения Google должен одобрить дополнительную квоту."
+            )
+        user_calls = int(conn.execute(
+            "SELECT COUNT(*) FROM youtube_api_usage WHERE user_id=? AND created_at>=?",
+            (user_id, day_start),
+        ).fetchone()[0])
+        if user_calls >= user_request_limit:
+            raise RuntimeError(f"Достигнут личный лимит YouTube API: {user_request_limit} запросов за сутки.")
         conn.execute(
             "INSERT INTO search_log(user_id,query,created_at) VALUES(?,?,?)",
             (user_id, query, now),
         )
-        return max(0, limit - int(total) - 1)
+        conn.execute(
+            "INSERT INTO youtube_api_usage(user_id,method,bucket,quota_cost,created_at) VALUES(?,?,?,?,?)",
+            (user_id, "search.list", "search", 1, now),
+        )
+        return {
+            "remainingUserSearches": max(0, user_search_limit - user_searches - 1),
+            "remainingUserRequests": max(0, user_request_limit - user_calls - 1),
+            "remainingProjectSearches": max(0, project_search_limit - project_searches - 1),
+        }
+
+
+
+def get_youtube_quota_status(
+    user_id: str,
+    *,
+    user_search_limit: int | None = None,
+    user_request_limit: int | None = None,
+    project_search_limit: int | None = None,
+    shared_units_limit: int | None = None,
+) -> dict[str, int]:
+    """Return application caps and shared YouTube project quota usage for today (Pacific time)."""
+    user_search_limit = user_search_limit or settings.daily_search_limit
+    user_request_limit = user_request_limit or settings.youtube_requests_per_user
+    project_search_limit = project_search_limit or settings.youtube_project_search_limit
+    shared_units_limit = shared_units_limit or settings.youtube_daily_shared_units
+    day_start = _youtube_day_start()
+    with connect() as conn:
+        user_searches = int(conn.execute(
+            "SELECT COUNT(*) FROM search_log WHERE user_id=? AND created_at>=?", (user_id, day_start)
+        ).fetchone()[0])
+        user_calls = int(conn.execute(
+            "SELECT COUNT(*) FROM youtube_api_usage WHERE user_id=? AND created_at>=?", (user_id, day_start)
+        ).fetchone()[0])
+        project_searches = int(conn.execute(
+            "SELECT COUNT(*) FROM youtube_api_usage WHERE bucket='search' AND created_at>=?", (day_start,)
+        ).fetchone()[0])
+        shared_used = int(conn.execute(
+            "SELECT COALESCE(SUM(quota_cost),0) FROM youtube_api_usage WHERE bucket='shared' AND created_at>=?", (day_start,)
+        ).fetchone()[0])
+    return {
+        "remainingUserSearches": max(0, user_search_limit - user_searches),
+        "remainingUserRequests": max(0, user_request_limit - user_calls),
+        "remainingProjectSearches": max(0, project_search_limit - project_searches),
+        "remainingProjectSharedUnits": max(0, shared_units_limit - shared_used),
+        "usedProjectSearches": project_searches,
+        "usedProjectSharedUnits": shared_used,
+    }
+
+def save_recommendation_event(
+    user_id: str,
+    event_type: str,
+    item: dict[str, Any],
+    watch_seconds: float = 0,
+    duration_seconds: float = 0,
+) -> None:
+    allowed = {"impression", "open", "watch_progress", "completed", "skipped", "liked", "disliked", "rating_removed", "not_interested"}
+    if event_type not in allowed or not item.get("videoId"):
+        return
+    now = time.time()
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO recommendation_events(user_id,video_id,event_type,item_json,watch_seconds,duration_seconds,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (user_id, str(item["videoId"]), event_type, json.dumps(item, ensure_ascii=False),
+             max(0.0, min(float(watch_seconds or 0), 86400.0)),
+             max(0.0, min(float(duration_seconds or 0), 86400.0)), now),
+        )
+
+
+def get_recommendation_signals(user_id: str) -> dict[str, Any]:
+    since = time.time() - 180 * 86400
+    with connect() as conn:
+        searches = conn.execute(
+            "SELECT query,COUNT(*) AS uses,MAX(created_at) AS last_used FROM user_interest_log "
+            "WHERE user_id=? AND created_at>? GROUP BY lower(query) ORDER BY last_used DESC LIMIT 40",
+            (user_id, since),
+        ).fetchall()
+        events = conn.execute(
+            "SELECT video_id,event_type,item_json,watch_seconds,duration_seconds,created_at "
+            "FROM recommendation_events WHERE user_id=? AND created_at>? ORDER BY created_at DESC LIMIT 1500",
+            (user_id, since),
+        ).fetchall()
+        favorites = conn.execute("SELECT item_json FROM favorites WHERE user_id=? ORDER BY created_at DESC LIMIT 300", (user_id,)).fetchall()
+        later = conn.execute("SELECT item_json FROM watch_later WHERE user_id=? ORDER BY created_at DESC LIMIT 300", (user_id,)).fetchall()
+        subscriptions = conn.execute(
+            "SELECT channel_id,title,thumbnail,subscription_id FROM youtube_subscriptions WHERE user_id=?",
+            (user_id,),
+        ).fetchall()
+    return {
+        "searches": [dict(row) for row in searches],
+        "events": [dict(row) for row in events],
+        "favorites": [json.loads(row["item_json"]) for row in favorites],
+        "watchLater": [json.loads(row["item_json"]) for row in later],
+        "subscriptions": [dict(row) for row in subscriptions],
+    }
+
+
+def get_recommendation_cursor(user_id: str, topic_key: str) -> str | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT next_page_token FROM recommendation_cursors WHERE user_id=? AND topic_key=?",
+            (user_id, topic_key),
+        ).fetchone()
+    return str(row["next_page_token"]) if row and row["next_page_token"] else None
+
+
+def set_recommendation_cursor(user_id: str, topic_key: str, next_page_token: str | None) -> None:
+    with connect() as conn:
+        if not next_page_token:
+            conn.execute(
+                "DELETE FROM recommendation_cursors WHERE user_id=? AND topic_key=?",
+                (user_id, topic_key),
+            )
+            return
+        conn.execute(
+            "INSERT INTO recommendation_cursors(user_id,topic_key,next_page_token,updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(user_id,topic_key) DO UPDATE SET "
+            "next_page_token=excluded.next_page_token,updated_at=excluded.updated_at",
+            (user_id, topic_key, str(next_page_token)[:1000], time.time()),
+        )
+
+
+def get_recently_exposed_video_ids(user_id: str, days: int = 4, limit: int = 400) -> set[str]:
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT DISTINCT video_id FROM recommendation_events WHERE user_id=? AND event_type='impression' "
+            "AND created_at>? ORDER BY created_at DESC LIMIT ?",
+            (user_id, time.time() - days * 86400, limit),
+        ).fetchall()
+    return {str(row["video_id"]) for row in rows}
+
+
+def upsert_youtube_subscriptions(user_id: str, items: list[dict[str, Any]]) -> None:
+    now = time.time()
+    with connect() as conn:
+        conn.executemany(
+            "INSERT INTO youtube_subscriptions(user_id,channel_id,subscription_id,title,thumbnail,updated_at) "
+            "VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,channel_id) DO UPDATE SET "
+            "subscription_id=excluded.subscription_id,title=excluded.title,thumbnail=excluded.thumbnail,updated_at=excluded.updated_at",
+            [(user_id, str(item.get("channelId", "")), item.get("subscriptionId"),
+              str(item.get("title", "Канал"))[:200], str(item.get("thumbnail", ""))[:1000], now)
+             for item in items if item.get("channelId")],
+        )
+
+
+def get_youtube_subscription(user_id: str, channel_id: str) -> dict[str, Any] | None:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM youtube_subscriptions WHERE user_id=? AND channel_id=?",
+            (user_id, channel_id),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def remove_youtube_subscription(user_id: str, channel_id: str) -> None:
+    with connect() as conn:
+        conn.execute("DELETE FROM youtube_subscriptions WHERE user_id=? AND channel_id=?", (user_id, channel_id))
 
 
 def save_history(user_id: str, item: dict[str, Any]) -> None:
@@ -368,21 +647,24 @@ def get_account_oauth(account_id: str, provider: str) -> dict[str, Any] | None:
 
 def save_oauth_account(provider: str, subject: str, account_id: str, email: str | None,
                        display_name: str | None, access_token_enc: str | None = None,
-                       refresh_token_enc: str | None = None, token_expires_at: float | None = None) -> None:
+                       refresh_token_enc: str | None = None, token_expires_at: float | None = None,
+                       scopes: str | None = None) -> None:
     with connect() as conn:
-        old = conn.execute("SELECT access_token_enc,refresh_token_enc FROM oauth_accounts WHERE provider=? AND subject=?",
+        old = conn.execute("SELECT access_token_enc,refresh_token_enc,scopes FROM oauth_accounts WHERE provider=? AND subject=?",
                            (provider, subject)).fetchone()
         if old:
             access_token_enc = access_token_enc or old["access_token_enc"]
             refresh_token_enc = refresh_token_enc or old["refresh_token_enc"]
+            scopes = scopes or old["scopes"]
         conn.execute("""INSERT INTO oauth_accounts(provider,subject,account_id,email,display_name,access_token_enc,
-                       refresh_token_enc,token_expires_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)
+                       refresh_token_enc,token_expires_at,scopes,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(provider,subject) DO UPDATE SET account_id=excluded.account_id,email=excluded.email,
                        display_name=excluded.display_name,access_token_enc=excluded.access_token_enc,
                        refresh_token_enc=excluded.refresh_token_enc,token_expires_at=excluded.token_expires_at,
+                       scopes=excluded.scopes,
                        updated_at=excluded.updated_at""",
                      (provider, subject, account_id, email, display_name, access_token_enc,
-                      refresh_token_enc, token_expires_at, time.time()))
+                      refresh_token_enc, token_expires_at, scopes or "", time.time()))
 
 
 def update_oauth_tokens(provider: str, subject: str, access_token_enc: str, refresh_token_enc: str | None,
@@ -396,9 +678,18 @@ def update_oauth_tokens(provider: str, subject: str, access_token_enc: str, refr
 
 def list_account_connections(account_id: str) -> list[dict[str, Any]]:
     with connect() as conn:
-        rows = conn.execute("SELECT provider,email,display_name,updated_at FROM oauth_accounts WHERE account_id=?",
+        rows = conn.execute("SELECT provider,email,display_name,updated_at,scopes FROM oauth_accounts WHERE account_id=?",
                             (account_id,)).fetchall()
-    return [dict(row) for row in rows]
+    result = []
+    write_scope = "https://www.googleapis.com/auth/youtube.force-ssl"
+    for row in rows:
+        item = dict(row)
+        scopes = set(str(item.pop("scopes", "")).split())
+        item["youtube_write_enabled"] = bool(scopes.intersection({
+            write_scope, "https://www.googleapis.com/auth/youtube",
+        })) if item["provider"] == "google" else False
+        result.append(item)
+    return result
 
 
 def merge_user_data(source_user_id: str | None, target_user_id: str) -> None:
@@ -418,9 +709,22 @@ def merge_user_data(source_user_id: str | None, target_user_id: str) -> None:
                      (target_user_id, source_user_id))
         conn.execute("UPDATE search_log SET user_id=? WHERE user_id=?", (target_user_id, source_user_id))
         conn.execute("UPDATE user_interest_log SET user_id=? WHERE user_id=?", (target_user_id, source_user_id))
+        conn.execute("UPDATE youtube_api_usage SET user_id=? WHERE user_id=?", (target_user_id, source_user_id))
+        conn.execute("""INSERT OR REPLACE INTO recommendation_cursors(user_id,topic_key,next_page_token,updated_at)
+                       SELECT ?,topic_key,next_page_token,updated_at FROM recommendation_cursors WHERE user_id=?""",
+                     (target_user_id, source_user_id))
+        conn.execute("""INSERT INTO recommendation_events(user_id,video_id,event_type,item_json,watch_seconds,duration_seconds,created_at)
+                       SELECT ?,video_id,event_type,item_json,watch_seconds,duration_seconds,created_at
+                       FROM recommendation_events WHERE user_id=?""", (target_user_id, source_user_id))
+        conn.execute("""INSERT OR IGNORE INTO youtube_subscriptions(user_id,channel_id,subscription_id,title,thumbnail,updated_at)
+                       SELECT ?,channel_id,subscription_id,title,thumbnail,updated_at FROM youtube_subscriptions WHERE user_id=?""",
+                     (target_user_id, source_user_id))
         conn.execute("DELETE FROM favorites WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM history WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM notes WHERE user_id=?", (source_user_id,))
+        conn.execute("DELETE FROM recommendation_events WHERE user_id=?", (source_user_id,))
+        conn.execute("DELETE FROM recommendation_cursors WHERE user_id=?", (source_user_id,))
+        conn.execute("DELETE FROM youtube_subscriptions WHERE user_id=?", (source_user_id,))
         conn.execute("""INSERT OR IGNORE INTO watch_later(user_id,video_id,item_json,created_at)
                        SELECT ?,video_id,item_json,created_at FROM watch_later WHERE user_id=?""",
                      (target_user_id, source_user_id))
