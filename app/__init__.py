@@ -1,0 +1,1 @@
+"""VideoHub Telegram Mini App."""

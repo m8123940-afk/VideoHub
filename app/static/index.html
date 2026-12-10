@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090b16">
+  <title>VideoHub</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-mark">▶</div>
+      <div class="brand-copy">
+        <div class="brand-name">Video<span>Hub</span></div>
+        <div class="brand-subtitle">Твоя видеотека в Telegram</div>
+      </div>
+      <div class="source-pill"><span class="live-dot"></span> YouTube</div>
+    </header>
+
+    <main>
+      <section class="hero" id="homeView">
+        <div class="eyebrow">СМОТРИ И ОТКРЫВАЙ НОВОЕ</div>
+        <h1>Что будем<br><span>смотреть?</span></h1>
+        <p class="hero-text">Ищи видео, сохраняй интересное и возвращайся к просмотру.</p>
+        <form class="search-box" id="searchForm">
+          <span class="search-icon">⌕</span>
+          <input id="searchInput" type="search" placeholder="Найти видео или канал…" minlength="2" maxlength="100" autocomplete="off">
+          <button type="submit" class="search-button">Найти</button>
+        </form>
+        <div class="quota-line"><span id="statusDot" class="status-dot"></span><span id="statusText">Подключение поиска…</span></div>
+      </section>
+
+      <section class="section-block" id="categoriesBlock">
+        <div class="section-heading"><div><div class="eyebrow">НАЧНИ С ТЕМЫ</div><h2>Категории</h2></div></div>
+        <div class="category-grid">
+          <button class="category-card cat-games" data-query="игры прохождение"><span>🎮</span><b>Игры</b><small>Гейминг и прохождения</small></button>
+          <button class="category-card cat-music" data-query="популярная музыка"><span>🎧</span><b>Музыка</b><small>Клипы и выступления</small></button>
+          <button class="category-card cat-sport" data-query="спорт лучшие моменты"><span>⚽</span><b>Спорт</b><small>Матчи и обзоры</small></button>
+          <button class="category-card cat-learn" data-query="научно популярные видео"><span>🧠</span><b>Наука</b><small>Узнавай новое</small></button>
+          <button class="category-card cat-tech" data-query="технологии обзоры"><span>💻</span><b>Технологии</b><small>Гаджеты и открытия</small></button>
+          <button class="category-card cat-fun" data-query="смешные видео"><span>😄</span><b>Юмор</b><small>Для хорошего настроения</small></button>
+        </div>
+      </section>
+
+      <section class="section-block results-section hidden" id="resultsSection">
+        <div class="section-heading"><div><div class="eyebrow">РЕЗУЛЬТАТЫ</div><h2 id="resultsTitle">Найденные видео</h2></div><span class="result-count" id="resultCount"></span></div>
+        <div class="video-grid" id="resultsGrid"></div>
+        <button class="load-more hidden" id="loadMoreButton">Показать ещё</button>
+      </section>
+
+      <section class="section-block hidden" id="shortsSection">
+        <div class="section-heading"><div><div class="eyebrow">КОРОТКИЙ ФОРМАТ</div><h2>Shorts</h2></div><span class="result-count">Короткие видео</span></div>
+        <p class="section-hint">Подборка коротких роликов YouTube. Поиск API ограничивает длительность до 4 минут, поэтому не каждый ролик обязательно относится к формату Shorts.</p>
+        <form class="search-box compact-search" id="shortsSearchForm">
+          <span class="search-icon">⌕</span><input id="shortsSearchInput" type="search" value="#Shorts" placeholder="Поиск Shorts…" maxlength="100">
+          <button type="submit" class="search-button">Найти</button>
+        </form>
+        <div class="video-grid shorts-grid" id="shortsGrid"></div>
+        <button class="load-more hidden" id="shortsMoreButton">Показать ещё</button>
+      </section>
+
+      <section class="section-block hidden" id="librarySection">
+        <div class="section-heading"><div><div class="eyebrow">ТВОЯ КОЛЛЕКЦИЯ</div><h2>Библиотека</h2></div></div>
+        <div class="library-tabs">
+          <button class="library-tab active" data-library="favorites">⭐ Избранное</button>
+          <button class="library-tab" data-library="history">🕘 История</button>
+        </div>
+        <div class="video-grid" id="libraryGrid"></div>
+      </section>
+
+      <section class="section-block hidden" id="accountSection">
+        <div class="section-heading"><div><div class="eyebrow">ТВОЙ ПРОФИЛЬ</div><h2>Аккаунт</h2></div></div>
+        <div id="accountSignedOut" class="account-panel">
+          <h3>Войди в VideoHub</h3>
+          <p>Сохраняй библиотеку и историю между устройствами. Для подключения данных YouTube используй безопасный вход Google.</p>
+          <div class="oauth-buttons">
+            <button class="oauth-button google-button" id="googleLoginButton"><span class="oauth-symbol">G</span>Вход с Google</button>
+            <button class="oauth-button apple-button" id="appleLoginButton"><span class="oauth-symbol">●</span>Вход с Apple</button>
+          </div>
+          <div class="account-divider"><span>или аккаунт VideoHub</span></div>
+          <div class="auth-switch">
+            <button class="auth-tab active" data-auth-mode="login">Вход</button>
+            <button class="auth-tab" data-auth-mode="register">Регистрация</button>
+          </div>
+          <form id="accountForm" class="account-form">
+            <label for="accountUsername">Юзернейм</label>
+            <input id="accountUsername" name="username" autocomplete="username" minlength="3" maxlength="24" placeholder="например, mirs_07" required>
+            <label for="accountPassword">Пароль VideoHub</label>
+            <input id="accountPassword" name="password" type="password" autocomplete="current-password" minlength="10" maxlength="128" placeholder="Не пароль Google или Apple" required>
+            <p class="form-hint">Пароль здесь создаёт только аккаунт VideoHub. Никогда не вводи пароль Google или Apple в эту форму.</p>
+            <button type="submit" class="search-button account-submit" id="accountSubmit">Войти</button>
+          </form>
+        </div>
+        <div id="accountSignedIn" class="account-panel hidden">
+          <div class="profile-row"><div class="profile-avatar">✦</div><div><b id="profileName">Аккаунт</b><small id="profileEmail">Синхронизация включена</small></div></div>
+          <div id="connectionList" class="connection-list"></div>
+          <button class="oauth-button google-button" id="googleConnectButton"><span class="oauth-symbol">G</span>Подключить Google / YouTube</button>
+          <button class="disconnect-button hidden" id="disconnectGoogleButton">Отключить Google / YouTube</button>
+          <p class="form-hint">Google подключает доступ к подпискам и понравившимся видео. Вход Apple создаёт аккаунт VideoHub, но сам по себе не соединяет его с YouTube.</p>
+          <div class="account-tabs">
+            <button class="library-tab active" data-account-data="subscriptions">Подписки YouTube</button>
+            <button class="library-tab" data-account-data="liked">Мне нравится</button>
+          </div>
+          <div id="accountDataGrid" class="account-data-grid"></div>
+          <button class="load-more hidden" id="accountMoreButton">Показать ещё</button>
+          <button class="logout-button" id="logoutButton">Выйти из аккаунта</button>
+          <button class="delete-account-button" id="deleteAccountButton">Удалить аккаунт и все данные VideoHub</button>
+        </div>
+        <div class="account-legal">VideoHub использует YouTube API. Данные YouTube отображаются с атрибуцией YouTube. <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener">Условия YouTube</a> · <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Политика Google</a>.</div>
+      </section>
+
+      <section class="section-block empty-state" id="emptyState">
+        <div class="empty-icon">✦</div>
+        <b>Твоя следующая находка уже рядом</b>
+        <span>Введи запрос или выбери категорию выше.</span>
+      </section>
+    </main>
+    <footer class="app-footer"><a href="/privacy" target="_blank" rel="noopener">Конфиденциальность</a><a href="/terms" target="_blank" rel="noopener">Условия</a><a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener">Условия YouTube</a></footer>
+
+    <nav class="bottom-nav">
+      <button class="nav-item active" data-view="home"><span>⌂</span><small>Главная</small></button>
+      <button class="nav-item" data-view="search"><span>⌕</span><small>Поиск</small></button>
+      <button class="nav-item" data-view="shorts"><span>▣</span><small>Shorts</small></button>
+      <button class="nav-item" data-view="library"><span>▤</span><small>Библиотека</small></button>
+      <button class="nav-item" data-view="account"><span>◉</span><small>Аккаунт</small></button>
+    </nav>
+  </div>
+
+  <div class="player-overlay hidden" id="playerOverlay" role="dialog" aria-modal="true" aria-label="Просмотр видео">
+    <div class="player-sheet">
+      <div class="player-topline"><span class="player-source">▶ Видео с YouTube</span><button class="icon-button" id="closePlayer" aria-label="Закрыть">✕</button></div>
+      <div class="player-frame" id="playerFrame"></div>
+      <div class="player-info">
+        <h2 id="playerTitle"></h2>
+        <p id="playerChannel"></p>
+        <div class="player-actions">
+          <button class="action-button" id="favoriteButton">☆ В избранное</button>
+          <a class="action-button secondary" id="youtubeLink" href="#" target="_blank" rel="noopener noreferrer">Открыть на YouTube ↗</a>
+        </div>
+        <div class="note-editor">
+          <label for="videoNote">Моя заметка к видео</label>
+          <textarea id="videoNote" maxlength="4000" placeholder="Напиши, что важно запомнить, или оставь себе заметку…"></textarea>
+          <button class="action-button" id="saveNoteButton">Сохранить заметку</button>
+        </div>
+        <p class="player-note">Плеер предоставлен YouTube: сохраняются его обозначение, стандартные элементы управления и реклама, если она показывается для ролика.</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="policy-gate" id="policyGate" role="dialog" aria-modal="true" aria-labelledby="policyTitle">
+    <div class="policy-card">
+      <div class="eyebrow">ПЕРЕД НАЧАЛОМ</div>
+      <h2 id="policyTitle">Правила и конфиденциальность</h2>
+      <p>VideoHub использует YouTube API. Твои данные аккаунта, список избранного и история VideoHub хранятся для синхронизации. Подключение Google отдельно даёт доступ только к запрошенным данным YouTube.</p>
+      <p>Посмотри <a href="/privacy" target="_blank" rel="noopener">Политику конфиденциальности VideoHub</a>, <a href="/terms" target="_blank" rel="noopener">Условия VideoHub</a> и <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener">Условия YouTube</a>.</p>
+      <label class="policy-check"><input type="checkbox" id="policyCheck"><span>Я прочитал(а) и принимаю политику и условия использования.</span></label>
+      <button class="search-button policy-accept" id="policyAccept" disabled>Продолжить</button>
+    </div>
+  </div>
+  <div class="toast" id="toast" role="status"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
