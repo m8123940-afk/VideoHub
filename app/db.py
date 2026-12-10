@@ -80,6 +80,16 @@ def init_db() -> None:
                 updated_at REAL NOT NULL,
                 PRIMARY KEY(user_id, topic_key)
             );
+            CREATE TABLE IF NOT EXISTS video_reactions (
+                user_id TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                rating TEXT NOT NULL CHECK(rating IN ('like','dislike')),
+                item_json TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                PRIMARY KEY(user_id, video_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_video_reactions_video_rating
+                ON video_reactions(video_id, rating);
             CREATE TABLE IF NOT EXISTS youtube_subscriptions (
                 user_id TEXT NOT NULL,
                 channel_id TEXT NOT NULL,
@@ -358,7 +368,7 @@ def save_recommendation_event(
     watch_seconds: float = 0,
     duration_seconds: float = 0,
 ) -> None:
-    allowed = {"impression", "open", "watch_progress", "completed", "skipped", "liked", "disliked", "rating_removed", "not_interested"}
+    allowed = {"impression", "open", "watch_progress", "completed", "skipped", "liked", "disliked", "rating_removed", "not_interested", "channel_not_interested"}
     if event_type not in allowed or not item.get("videoId"):
         return
     now = time.time()
@@ -382,8 +392,15 @@ def get_recommendation_signals(user_id: str) -> dict[str, Any]:
         ).fetchall()
         events = conn.execute(
             "SELECT video_id,event_type,item_json,watch_seconds,duration_seconds,created_at "
-            "FROM recommendation_events WHERE user_id=? AND created_at>? ORDER BY created_at DESC LIMIT 1500",
+            "FROM recommendation_events WHERE user_id=? AND created_at>? ORDER BY created_at DESC LIMIT 2000",
             (user_id, since),
+        ).fetchall()
+        # Recent history from the legacy library is also useful as a weak signal.
+        # Older history is deliberately not used to infer current interests.
+        recent_history = conn.execute(
+            "SELECT video_id,item_json,watched_at FROM history WHERE user_id=? AND watched_at>? "
+            "ORDER BY watched_at DESC LIMIT 240",
+            (user_id, time.time() - 120 * 86400),
         ).fetchall()
         favorites = conn.execute("SELECT item_json FROM favorites WHERE user_id=? ORDER BY created_at DESC LIMIT 300", (user_id,)).fetchall()
         later = conn.execute("SELECT item_json FROM watch_later WHERE user_id=? ORDER BY created_at DESC LIMIT 300", (user_id,)).fetchall()
@@ -394,10 +411,78 @@ def get_recommendation_signals(user_id: str) -> dict[str, Any]:
     return {
         "searches": [dict(row) for row in searches],
         "events": [dict(row) for row in events],
+        "history": [dict(row) for row in recent_history],
         "favorites": [json.loads(row["item_json"]) for row in favorites],
         "watchLater": [json.loads(row["item_json"]) for row in later],
         "subscriptions": [dict(row) for row in subscriptions],
     }
+
+
+def get_history_video_ids(user_id: str, limit: int = 20000) -> set[str]:
+    """Return previously watched IDs so the homepage never recommends them again."""
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT video_id FROM history WHERE user_id=? ORDER BY watched_at DESC LIMIT ?",
+            (user_id, max(1, min(int(limit), 50000))),
+        ).fetchall()
+    return {str(row["video_id"]) for row in rows if row["video_id"]}
+
+
+def set_video_reaction(user_id: str, video_id: str, rating: str, item: dict[str, Any]) -> None:
+    """Persist a VideoHub-local reaction; it is separate from public YouTube like counts."""
+    if rating not in {"like", "dislike", "none"}:
+        raise ValueError("unsupported reaction")
+    with connect() as conn:
+        if rating == "none":
+            conn.execute("DELETE FROM video_reactions WHERE user_id=? AND video_id=?", (user_id, video_id))
+        else:
+            conn.execute(
+                "INSERT INTO video_reactions(user_id,video_id,rating,item_json,created_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(user_id,video_id) DO UPDATE SET rating=excluded.rating,item_json=excluded.item_json,created_at=excluded.created_at",
+                (user_id, video_id, rating, json.dumps(item, ensure_ascii=False), time.time()),
+            )
+
+
+def list_video_reactions(user_id: str, rating: str = "like", limit: int = 100) -> list[dict[str, Any]]:
+    if rating not in {"like", "dislike"}:
+        return []
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT item_json FROM video_reactions WHERE user_id=? AND rating=? ORDER BY created_at DESC LIMIT ?",
+            (user_id, rating, max(1, min(int(limit), 500))),
+        ).fetchall()
+    result = []
+    for row in rows:
+        try:
+            item = json.loads(row["item_json"])
+            if isinstance(item, dict):
+                result.append(item)
+        except (TypeError, json.JSONDecodeError):
+            continue
+    return result
+
+
+def get_video_reaction_summary(user_id: str, video_ids: list[str]) -> dict[str, dict[str, Any]]:
+    ids = list(dict.fromkeys(str(v) for v in video_ids if v))[:50]
+    if not ids:
+        return {}
+    marks = ",".join("?" for _ in ids)
+    with connect() as conn:
+        rows = conn.execute(
+            f"SELECT video_id, SUM(CASE WHEN rating='like' THEN 1 ELSE 0 END) AS likes, "
+            f"SUM(CASE WHEN rating='dislike' THEN 1 ELSE 0 END) AS dislikes, "
+            f"MAX(CASE WHEN user_id=? THEN rating ELSE NULL END) AS my_rating "
+            f"FROM video_reactions WHERE video_id IN ({marks}) GROUP BY video_id",
+            [user_id, *ids],
+        ).fetchall()
+    result = {video_id: {"likes": 0, "dislikes": 0, "rating": "none"} for video_id in ids}
+    for row in rows:
+        result[str(row["video_id"])] = {
+            "likes": int(row["likes"] or 0),
+            "dislikes": int(row["dislikes"] or 0),
+            "rating": str(row["my_rating"] or "none"),
+        }
+    return result
 
 
 def get_recommendation_cursor(user_id: str, topic_key: str) -> str | None:
@@ -613,6 +698,20 @@ def get_session_account(token_hash: str) -> str | None:
     return None
 
 
+def renew_session(token_hash: str, expires_at: float, renew_within_seconds: int = 7 * 86400) -> bool:
+    """Sliding renewal for a valid persistent login cookie; never creates a new session."""
+    now = time.time()
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT expires_at FROM account_sessions WHERE token_hash=? AND expires_at>?",
+            (token_hash, now),
+        ).fetchone()
+        if not row or float(row["expires_at"]) > now + renew_within_seconds:
+            return False
+        conn.execute("UPDATE account_sessions SET expires_at=? WHERE token_hash=?", (expires_at, token_hash))
+        return True
+
+
 def delete_session(token_hash: str) -> None:
     with connect() as conn:
         conn.execute("DELETE FROM account_sessions WHERE token_hash=?", (token_hash,))
@@ -723,6 +822,10 @@ def merge_user_data(source_user_id: str | None, target_user_id: str) -> None:
         conn.execute("DELETE FROM history WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM notes WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM recommendation_events WHERE user_id=?", (source_user_id,))
+        conn.execute("""INSERT OR REPLACE INTO video_reactions(user_id,video_id,rating,item_json,created_at)
+                       SELECT ?,video_id,rating,item_json,created_at FROM video_reactions WHERE user_id=?""",
+                     (target_user_id, source_user_id))
+        conn.execute("DELETE FROM video_reactions WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM recommendation_cursors WHERE user_id=?", (source_user_id,))
         conn.execute("DELETE FROM youtube_subscriptions WHERE user_id=?", (source_user_id,))
         conn.execute("""INSERT OR IGNORE INTO watch_later(user_id,video_id,item_json,created_at)

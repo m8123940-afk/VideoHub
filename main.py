@@ -7,7 +7,24 @@ from app.main import app
 from bot import run_bot
 
 
+def _warn_if_sessions_can_be_lost() -> None:
+    """Sessions live in SQLite. On hosts like Render the project folder is wiped on
+    every deploy/restart unless DATABASE_PATH points at a persistent disk."""
+    import os
+    from pathlib import Path
+
+    db_path = Path(settings.database_path)
+    on_render = bool(os.getenv("RENDER"))
+    if on_render and not db_path.is_absolute():
+        print(
+            "ВНИМАНИЕ: DATABASE_PATH указывает на папку проекта. На Render после каждого "
+            "перезапуска база очищается, и все входы слетают. Подключи Persistent Disk "
+            "(например, mount path /var/data) и задай DATABASE_PATH=/var/data/videohub.sqlite3."
+        )
+
+
 async def main() -> None:
+    _warn_if_sessions_can_be_lost()
     if not settings.bot_token:
         raise SystemExit("Не задан BOT_TOKEN. Скопируй .env.example в .env и вставь токен бота.")
     if not settings.webapp_url:

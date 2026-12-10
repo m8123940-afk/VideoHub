@@ -53,12 +53,13 @@
     status: null,
     favoriteIds: new Set(), laterIds: new Set(),
     home: { cat: '', q: '', token: null, loading: false, mode: 'trending', items: [], reloadAfter: false },
-    results: { q: '', token: null, loading: false, items: [] },
+    results: { q: '', token: null, loading: false, items: [], channel: '', filters: { order: 'relevance', published: 'any', live: 'any', duration: 'any' } },
     lastFeed: [],
-    watch: { video: null, commentsToken: null, commentsOrder: 'relevance', rating: 'none', subscribed: null },
-    shorts: { items: [], token: null, loading: false, query: '#Shorts', active: -1, player: null, loaded: false, ratings: {} },
-    feed: { kind: '', token: null },
-    channelPage: { channelId: null, profile: null, subscribed: null, loading: false },
+    watch: { video: null, commentsToken: null, commentsOrder: 'relevance', rating: 'none', localRating: 'none', youtubeRating: 'none', reactions: { likes: 0, dislikes: 0 }, subscribed: null },
+    shorts: { items: [], token: null, loading: false, query: '#Shorts', active: -1, player: null, loaded: false, ratings: {}, youtubeRatings: {}, reactions: {} },
+    feed: { kind: '', token: null, params: {} },
+    channelPage: { channelId: null, profile: null, subscribed: null, loading: false, tab: 'videos' },
+    youtubeProfile: null,
     authMode: 'login',
     subs: null,
   };
@@ -155,6 +156,14 @@
   const appChannelUrl = (id) => `#/channel/${encodeURIComponent(id || '')}`;
   const CHANNEL_ID_RE = /^UC[A-Za-z0-9_-]{22}$/;
   const thumbFor = (v) => v.thumbnail || `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`;
+  // ISO 8601 duration (PT#H#M#S) -> seconds
+  function durationSec(iso) {
+    const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso || '');
+    if (!m) return 0;
+    return (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0);
+  }
+  // Shorts are vertical clips up to 3 minutes; keep them out of the long-form grid.
+  const isShortVideo = (v) => { const s = durationSec(v.duration); return s > 0 && s <= 180; };
 
   // Payload accepted by the backend VideoPayload model
   function toPayload(v, kind) {
@@ -290,6 +299,7 @@
       ['fav', 'star', fav ? 'Убрать из избранного' : 'Добавить в избранное'],
       ['share', 'share', 'Поделиться'],
       ['not-interested', 'close', 'Не интересно'],
+      ...(v.channelId ? [['channel-not-interested', 'close', 'Не рекомендовать канал']] : []),
       ['yt', 'external', 'Открыть на YouTube'],
     ];
   }
@@ -307,6 +317,13 @@
           await api('/api/events', { method: 'POST', body: JSON.stringify({ eventType: 'not_interested', video: toPayload(v) }) });
           qsa('[data-vid]').find((node) => node.dataset.vid === v.videoId)?.remove();
           toast('Понял. Будем реже рекомендовать похожие видео.');
+        } catch (err) { toast(err.message); }
+      }
+      if (act === 'channel-not-interested') {
+        try {
+          await api('/api/events', { method: 'POST', body: JSON.stringify({ eventType: 'channel_not_interested', video: toPayload(v) }) });
+          qsa('[data-vid]').filter((node) => registry.get(node.dataset.vid)?.channelId === v.channelId).forEach((node) => node.remove());
+          toast('Этот канал больше не будет попадать в рекомендации.');
         } catch (err) { toast(err.message); }
       }
       if (act === 'yt') window.open(ytWatchUrl(v.videoId), '_blank', 'noopener');
@@ -508,6 +525,19 @@
     loadHome(chip.dataset.cat, chip.dataset.q || '');
   }));
 
+  // Horizontal Shorts shelf at the top of Home; keeps clips out of the long-form grid.
+  function shelfShortHtml(v) {
+    return `<a class="shelf-short" href="#/shorts/${esc(v.videoId)}"><span class="shelf-thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy" referrerpolicy="no-referrer"></span><span class="shelf-title">${esc(decodeEntities(v.title || ''))}</span><small>${esc(viewsText(v.viewCount))}</small></a>`;
+  }
+  function renderHomeShorts(list, append) {
+    const shelf = $('homeShorts');
+    if (!append) shelf.innerHTML = '<div class="shelf-head"><h2>Shorts</h2></div><div class="shelf-row"></div>';
+    if (!list.length) { if (!append) shelf.classList.add('hidden'); return; }
+    register(list);
+    shelf.classList.remove('hidden');
+    shelf.querySelector('.shelf-row').insertAdjacentHTML('beforeend', list.map(shelfShortHtml).join(''));
+  }
+
   async function loadHome(cat = '', fallbackQ = '', append = false) {
     const h = state.home;
     if (h.loading) { if (!append) h.reloadAfter = true; return; }
@@ -515,6 +545,7 @@
       const personalized = !!state.account;
       Object.assign(h, { cat, q: fallbackQ, token: null, mode: personalized ? 'recommendations' : 'trending', items: [] });
       $('homeGrid').innerHTML = skeletonCards(12);
+      $('homeShorts').classList.add('hidden'); $('homeShorts').innerHTML = '';
       $('homeNote').classList.add('hidden');
       window.scrollTo({ top: 0 });
     } else if (!h.token) return;
@@ -547,16 +578,19 @@
         data.items = await enrichVideos(data.items || []);
       }
       if (reqCat !== h.cat) return;
-      const items = data.items || [];
-      register(items);
+      const incoming = data.items || [];
+      register(incoming);
+      const shortItems = incoming.filter(isShortVideo).map((v) => ({ ...v, kind: 'shorts' }));
+      const items = incoming.filter((v) => !isShortVideo(v));
+      renderHomeShorts(shortItems, append);
       h.items = append ? h.items.concat(items) : items;
       state.lastFeed = h.items;
       if (!append) $('homeGrid').innerHTML = '';
-      if (!h.items.length) {
+      if (!h.items.length && $('homeShorts').classList.contains('hidden')) {
         $('homeGrid').innerHTML = emptyHtml('home', 'Здесь пока пусто', 'Попробуй другую тему или воспользуйся поиском.');
-      } else $('homeGrid').insertAdjacentHTML('beforeend', items.map(cardHtml).join(''));
+      } else if (items.length) $('homeGrid').insertAdjacentHTML('beforeend', items.map(cardHtml).join(''));
       h.token = data.nextPageToken || null;
-      loadChannels(items.map((v) => v.channelId));
+      loadChannels(incoming.map((v) => v.channelId));
     } catch (err) {
       if (!append) $('homeGrid').innerHTML = emptyHtml('home', 'Не удалось загрузить видео', err.message, '<button class="btn btn-tonal" onclick="location.reload()">Повторить</button>');
       else toast(err.message);
@@ -571,19 +605,31 @@
   observeSentinel('homeSentinel', () => { if (state.route?.name === 'home' && state.home.items.length) loadHome(state.home.cat, state.home.q, true); });
 
   // ---------------------------------------------------------------- Search results
+  function searchQueryString(q, pageToken) {
+    const f = state.results.filters;
+    const p = new URLSearchParams({ q, kind: 'videos', order: f.order, published: f.published, live: f.live, duration: f.duration });
+    if (state.results.channel) p.set('channelId', state.results.channel);
+    if (pageToken) p.set('pageToken', pageToken);
+    return p.toString();
+  }
+  // Filter bar: changing any control re-runs the current query from the first page.
+  document.querySelectorAll('#resultFilters select').forEach((sel) => sel.addEventListener('change', () => {
+    state.results.filters[sel.dataset.filter] = sel.value;
+    if (state.results.q) runSearch(state.results.q);
+  }));
   async function runSearch(q, append = false) {
     const r = state.results;
     if (r.loading) return;
     if (!append) {
       Object.assign(r, { q, token: null, items: [] });
-      $('resultsTitle').textContent = `Результаты: «${q}»`;
+      $('resultsTitle').textContent = state.results.channel ? `«${q}» в канале` : `Результаты: «${q}»`;
       $('resultCount').textContent = '';
       $('resultsList').innerHTML = skeletonRows(6);
       searchInput.value = q; $('searchClear').classList.remove('hidden');
     } else if (!r.token) return;
     r.loading = true;
     try {
-      const data = await api(`/api/search?q=${encodeURIComponent(q)}&kind=videos${append ? `&pageToken=${encodeURIComponent(r.token)}` : ''}`);
+      const data = await api(`/api/search?${searchQueryString(q, append ? r.token : '')}`);
       if (q !== r.q) return;
       const items = await enrichVideos(data.items || []);
       register(items);
@@ -736,31 +782,40 @@
 
   // ---------------------------------------------------------------- Watch page
   function paintRatingButtons() {
-    const rating = state.watch.rating || 'none';
+    const rating = state.watch.localRating !== 'none'
+      ? state.watch.localRating
+      : (state.watch.youtubeRating || 'none');
+    state.watch.rating = rating;
     $('likeBtn').classList.toggle('on', rating === 'like');
     $('dislikeBtn').classList.toggle('on', rating === 'dislike');
     $('likeBtn').setAttribute('aria-pressed', String(rating === 'like'));
     $('dislikeBtn').setAttribute('aria-pressed', String(rating === 'dislike'));
+    const counts = state.watch.reactions || { likes: 0, dislikes: 0 };
+    $('likeCount').textContent = counts.likes ? compact(counts.likes) : 'Нравится';
+    const dislikeCount = $('dislikeCount');
+    if (dislikeCount) dislikeCount.textContent = counts.dislikes ? compact(counts.dislikes) : '';
   }
 
   async function refreshWatchYouTubeState(video) {
-    if (!video?.videoId || !state.googleConnected) {
-      state.watch.rating = 'none';
-      state.watch.subscribed = null;
-      paintRatingButtons();
-      paintOwner(video || state.watch.video || {});
-      return;
-    }
+    if (!video?.videoId) return;
     const currentId = video.videoId;
-    const tasks = [
-      api(`/api/youtube/rating?video_id=${encodeURIComponent(currentId)}`).then((data) => {
+    const tasks = [api(`/api/reactions?ids=${encodeURIComponent(currentId)}`).then((data) => {
+      if (state.watch.video?.videoId !== currentId) return;
+      const summary = data.items?.[currentId] || { likes: 0, dislikes: 0, rating: 'none' };
+      state.watch.reactions = summary;
+      state.watch.localRating = summary.rating || 'none';
+      paintRatingButtons();
+    }).catch(() => {})];
+
+    if (state.googleConnected && state.googleWriteEnabled) {
+      tasks.push(api(`/api/youtube/rating?video_id=${encodeURIComponent(currentId)}`).then((data) => {
         if (state.watch.video?.videoId === currentId) {
-          state.watch.rating = data.rating || 'none';
+          state.watch.youtubeRating = data.rating || 'none';
           paintRatingButtons();
         }
-      }).catch(() => {}),
-    ];
-    if (video.channelId) {
+      }).catch(() => {}));
+    }
+    if (video.channelId && state.googleConnected) {
       tasks.push(api(`/api/youtube/subscription-status?channel_id=${encodeURIComponent(video.channelId)}`).then((data) => {
         if (state.watch.video?.videoId === currentId) {
           state.watch.subscribed = !!data.subscribed;
@@ -779,6 +834,9 @@
           paintOwner(video);
         }
       }));
+    } else {
+      state.watch.subscribed = state.subs?.some((item) => item.channelId === video.channelId) || false;
+      paintOwner(video);
     }
     await Promise.all(tasks);
   }
@@ -786,30 +844,39 @@
   async function setVideoRating(targetRating) {
     const video = state.watch.video;
     if (!video?.videoId) return;
-    if (!state.googleConnected) {
-      toast('Сначала подключи Google / YouTube в разделе «Аккаунт».');
-      location.hash = '#/account';
-      return;
-    }
-    if (!state.googleWriteEnabled) {
-      toast('Переподключи Google / YouTube и разреши управление оценками.');
-      startOAuth('google');
-      return;
-    }
-    const nextRating = state.watch.rating === targetRating ? 'none' : targetRating;
+    const current = state.watch.localRating !== 'none'
+      ? state.watch.localRating
+      : (state.watch.youtubeRating || 'none');
+    const nextRating = current === targetRating ? 'none' : targetRating;
     const buttons = [$('likeBtn'), $('dislikeBtn')];
     buttons.forEach((button) => { button.disabled = true; });
     try {
-      const data = await api('/api/youtube/rating', {
+      const data = await api('/api/reactions', {
         method: 'POST',
         body: JSON.stringify({ videoId: video.videoId, rating: nextRating, video: toPayload(video) }),
       });
-      state.watch.rating = data.rating || nextRating;
+      state.watch.localRating = data.rating || nextRating;
+      state.watch.reactions = { likes: data.likes || 0, dislikes: data.dislikes || 0 };
       paintRatingButtons();
-      toast(nextRating === 'like' ? 'Лайк поставлен на YouTube' : nextRating === 'dislike' ? 'Отметка «Не нравится» сохранена' : 'Оценка удалена');
+
+      let synced = false;
+      if (state.googleConnected && state.googleWriteEnabled) {
+        try {
+          const remote = await api('/api/youtube/rating', {
+            method: 'POST',
+            body: JSON.stringify({ videoId: video.videoId, rating: nextRating, video: toPayload(video) }),
+          });
+          state.watch.youtubeRating = remote.rating || nextRating;
+          synced = true;
+          paintRatingButtons();
+        } catch (syncError) {
+          toast(`Оценка сохранена в VideoHub, но YouTube не обновлён: ${syncError.message}`);
+          return;
+        }
+      }
+      toast(nextRating === 'none' ? 'Оценка удалена в VideoHub' : `Оценка сохранена в VideoHub${synced ? ' и YouTube' : ''}`);
     } catch (err) {
       toast(err.message);
-      if (err.status === 403) state.googleWriteEnabled = false;
     } finally {
       buttons.forEach((button) => { button.disabled = false; });
     }
@@ -855,10 +922,31 @@
     } finally { button.disabled = false; }
   }
 
+  $('channelSearchForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = $('channelSearchInput').value.trim();
+    const channel = state.channelPage.channelId;
+    if (q.length < 2 || !CHANNEL_ID_RE.test(channel || '')) return;
+    location.hash = `#/results?${new URLSearchParams({ q, channel })}`;
+  });
+
+  // Live broadcasts: show YouTube's official live chat embed instead of the comment list.
+  function renderLiveChat(v) {
+    const box = $('liveChatBox'), frame = $('liveChatFrame'), comments = $('comments');
+    const live = !!v && v.liveBroadcastContent === 'live' && /^[A-Za-z0-9_-]{11}$/.test(v.videoId || '');
+    comments.classList.toggle('hidden', live);
+    if (!live) { box.classList.add('hidden'); frame.removeAttribute('src'); return; }
+    frame.src = `https://www.youtube.com/live_chat?v=${encodeURIComponent(v.videoId)}&embed_domain=${encodeURIComponent(location.hostname)}`;
+    box.classList.remove('hidden');
+  }
+
   async function openWatch(videoId) {
     let v = registry.get(videoId) || videoCache.get(videoId) || { videoId };
     state.watch.video = v;
     state.watch.rating = 'none';
+    state.watch.localRating = 'none';
+    state.watch.youtubeRating = 'none';
+    state.watch.reactions = { likes: 0, dislikes: 0 };
     state.watch.subscribed = null;
     paintRatingButtons();
     $('watchTitle').textContent = decodeEntities(v.title || '');
@@ -875,6 +963,7 @@
     }
     if (state.watch.video?.videoId !== videoId) return;
     v = { ...v, kind: v.kind || 'videos' };
+    renderLiveChat(v);
     state.watch.video = v; register([v]);
     playbackItem = v;
     paintWatch(v);
@@ -902,7 +991,8 @@
     const views = v.viewCount !== undefined && v.viewCount !== null ? `${Number(v.viewCount).toLocaleString('ru-RU')} ${plural(Number(v.viewCount), 'просмотр', 'просмотра', 'просмотров')}` : '';
     $('descMeta').textContent = [views, fullDate(v.publishedAt)].filter(Boolean).join('  ·  ');
     $('descText').innerHTML = linkify(v.description || 'Описание отсутствует.');
-    $('likeCount').textContent = v.likeCount ? compact(v.likeCount) : 'Нравится';
+    $('likeCount').textContent = state.watch.reactions.likes ? compact(state.watch.reactions.likes) : 'Нравится';
+    if ($('reactionCaption')) $('reactionCaption').textContent = 'реакции VideoHub';
     $('ytOpenBtn').href = ytWatchUrl(v.videoId);
     paintRatingButtons();
     paintOwner(v);
@@ -1015,9 +1105,37 @@
     $('recoList').innerHTML = list.length ? list.map(recoHtml).join('') : '<p class="muted">Рекомендаций пока нет — попробуй поиск.</p>';
   }
 
+  // Intro animation with the VideoHub mark, played when an account signs in.
+  function playIntro() {
+    const el = $('intro');
+    if (!el) return;
+    el.classList.remove('play'); void el.offsetWidth; el.classList.add('play');
+  }
+
+  // Pull down on Home (touch) to refresh the feed.
+  let pullStartY = null, pullReady = false;
+  window.addEventListener('touchstart', (e) => {
+    if (state.route?.name !== 'home' || window.scrollY > 0) { pullStartY = null; return; }
+    pullStartY = e.touches[0].clientY; pullReady = false;
+  }, { passive: true });
+  window.addEventListener('touchmove', (e) => {
+    if (pullStartY !== null) pullReady = e.touches[0].clientY - pullStartY > 90;
+  }, { passive: true });
+  window.addEventListener('touchend', () => {
+    if (pullReady && state.route?.name === 'home' && !state.home.loading) {
+      toast('Обновляем ленту…');
+      state.home.items = []; state.home.token = null;
+      loadHome(state.home.cat, state.home.q);
+    }
+    pullStartY = null; pullReady = false;
+  });
+
   // ---------------------------------------------------------------- Shorts
   const feedEl = $('shortsFeed');
   function shortHtml(v, i) {
+    const reaction = state.shorts.reactions[v.videoId] || { likes: 0, dislikes: 0, rating: 'none' };
+    const rating = reaction.rating && reaction.rating !== 'none'
+      ? reaction.rating : (state.shorts.youtubeRatings[v.videoId] || 'none');
     return `<div class="short" data-idx="${i}">
       <div class="short-stage" id="short-${i}">
         <img class="short-poster" src="${esc(`https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hq720.jpg`)}" onerror="this.onerror=null;this.src='${esc(thumbFor(v))}'" alt="" loading="lazy">
@@ -1025,43 +1143,56 @@
         <div class="short-info"><a class="short-channel channel-inline-link" href="${appChannelUrl(v.channelId)}">${avatarHtml(v.channelId, v.channelTitle)}<span>${esc(decodeEntities(v.channelTitle || ''))}</span></a><p>${esc(decodeEntities(v.title))}</p></div>
       </div>
       <div class="short-rail">
-        <button type="button" class="rail-btn ${state.shorts.ratings[v.videoId] === 'like' ? 'on' : ''}" data-rating="like" aria-pressed="${state.shorts.ratings[v.videoId] === 'like'}" title="Поставить лайк на YouTube"><span>${icon('like')}</span><span class="like-n">${v.likeCount ? compact(v.likeCount) : 'Нравится'}</span></button>
-        <button type="button" class="rail-btn ${state.shorts.ratings[v.videoId] === 'dislike' ? 'on' : ''}" data-rating="dislike" aria-pressed="${state.shorts.ratings[v.videoId] === 'dislike'}" title="Поставить отметку «Не нравится»"><span>${icon('dislike')}</span><span>Не нравится</span></button>
+        <button type="button" class="rail-btn ${rating === 'like' ? 'on' : ''}" data-rating="like" aria-pressed="${rating === 'like'}" title="Оценка в VideoHub"><span>${icon('like')}</span><span class="like-n">${reaction.likes ? compact(reaction.likes) : 'Нравится'}</span></button>
+        <button type="button" class="rail-btn ${rating === 'dislike' ? 'on' : ''}" data-rating="dislike" aria-pressed="${rating === 'dislike'}" title="Оценка в VideoHub"><span>${icon('dislike')}</span><span class="dislike-n">${reaction.dislikes ? compact(reaction.dislikes) : 'Не нравится'}</span></button>
         <button class="rail-btn" data-rail="comments"><span>${icon('comment')}</span><span class="cm-n">${v.commentCount ? compact(v.commentCount) : 'Комм.'}</span></button>
         <button class="rail-btn" data-rail="share"><span>${icon('share')}</span><span>Поделиться</span></button>
         <button class="rail-btn ${state.favoriteIds.has(v.videoId) ? 'on' : ''}" data-rail="save"><span>${icon('star')}</span><span>Сохранить</span></button>
+        <small class="short-reaction-caption">VideoHub</small>
       </div></div>`;
   }
   async function setShortRating(video, targetRating, button) {
-    if (!state.googleConnected) {
-      toast('Сначала подключи Google / YouTube в разделе «Аккаунт».');
-      location.hash = '#/account';
-      return;
-    }
-    if (!state.googleWriteEnabled) {
-      toast('Переподключи Google / YouTube и разреши управление оценками.');
-      startOAuth('google');
-      return;
-    }
-    const current = state.shorts.ratings[video.videoId] || 'none';
+    const localRating = state.shorts.reactions[video.videoId]?.rating || 'none';
+    const current = localRating !== 'none' ? localRating : (state.shorts.youtubeRatings[video.videoId] || 'none');
     const next = current === targetRating ? 'none' : targetRating;
     if (button) button.disabled = true;
     try {
-      const data = await api('/api/youtube/rating', {
+      const data = await api('/api/reactions', {
         method: 'POST',
         body: JSON.stringify({ videoId: video.videoId, rating: next, video: toPayload(video, 'shorts') }),
       });
+      state.shorts.reactions[video.videoId] = { likes: data.likes || 0, dislikes: data.dislikes || 0, rating: data.rating || next };
       state.shorts.ratings[video.videoId] = data.rating || next;
       const row = feedEl.querySelector(`.short[data-idx="${state.shorts.items.findIndex((v) => v.videoId === video.videoId)}"]`);
-      row?.querySelectorAll('[data-rating]').forEach((node) => {
-        const active = node.dataset.rating === state.shorts.ratings[video.videoId];
-        node.classList.toggle('on', active);
-        node.setAttribute('aria-pressed', String(active));
-      });
-      toast(next === 'like' ? 'Лайк поставлен на YouTube' : next === 'dislike' ? 'Отметка «Не нравится» сохранена' : 'Оценка удалена');
+      if (row) {
+        row.querySelectorAll('[data-rating]').forEach((node) => {
+          const active = node.dataset.rating === state.shorts.ratings[video.videoId];
+          node.classList.toggle('on', active);
+          node.setAttribute('aria-pressed', String(active));
+        });
+        const summary = state.shorts.reactions[video.videoId];
+        const likeNode = row.querySelector('.like-n');
+        const dislikeNode = row.querySelector('.dislike-n');
+        if (likeNode) likeNode.textContent = summary.likes ? compact(summary.likes) : 'Нравится';
+        if (dislikeNode) dislikeNode.textContent = summary.dislikes ? compact(summary.dislikes) : 'Не нравится';
+      }
+      if (state.googleConnected && state.googleWriteEnabled) {
+        try {
+          const remote = await api('/api/youtube/rating', {
+            method: 'POST',
+            body: JSON.stringify({ videoId: video.videoId, rating: next, video: toPayload(video, 'shorts') }),
+          });
+          state.shorts.youtubeRatings[video.videoId] = remote.rating || next;
+          toast(next === 'none' ? 'Оценка удалена в VideoHub и YouTube' : 'Оценка сохранена в VideoHub и YouTube');
+          return;
+        } catch (err) {
+          toast(`Оценка сохранена в VideoHub, но YouTube не обновлён: ${err.message}`);
+          return;
+        }
+      }
+      toast(next === 'none' ? 'Оценка удалена в VideoHub' : 'Оценка сохранена в VideoHub');
     } catch (err) {
       toast(err.message);
-      if (err.status === 403) state.googleWriteEnabled = false;
     } finally { if (button) button.disabled = false; }
   }
 
@@ -1075,11 +1206,31 @@
       const data = await api(`/api/search?q=${encodeURIComponent(s.query)}&kind=shorts${append ? `&pageToken=${encodeURIComponent(s.token)}` : ''}`);
       let items = (data.items || []).map((v) => ({ ...v, kind: 'shorts' }));
       items = await enrichVideos(items);
+      const durationSeconds = (value) => {
+        const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(String(value || ''));
+        return match ? Number(match[1] || 0) * 3600 + Number(match[2] || 0) * 60 + Number(match[3] || 0) : 0;
+      };
+      items = items.filter((v) => !v.duration || (durationSeconds(v.duration) > 0 && durationSeconds(v.duration) <= 180));
       items = items.map((v) => ({ ...v, kind: 'shorts' }));
-      if (state.googleConnected && items.length) {
+      if (items.length) {
+        try {
+          const reactionData = await api(`/api/reactions?ids=${items.map((v) => encodeURIComponent(v.videoId)).join(',')}`);
+          const incoming = reactionData.items || {};
+          s.reactions = append ? { ...s.reactions, ...incoming } : incoming;
+          for (const [id, summary] of Object.entries(incoming)) {
+            if (summary.rating && summary.rating !== 'none') s.ratings[id] = summary.rating;
+          }
+        } catch (_) {}
+      }
+      if (state.googleConnected && state.googleWriteEnabled && items.length) {
         try {
           const ratingData = await api(`/api/youtube/ratings?ids=${items.map((v) => encodeURIComponent(v.videoId)).join(',')}`);
-          s.ratings = append ? { ...s.ratings, ...(ratingData.ratings || {}) } : { ...(ratingData.ratings || {}) };
+          s.youtubeRatings = append ? { ...s.youtubeRatings, ...(ratingData.ratings || {}) } : { ...(ratingData.ratings || {}) };
+          for (const item of items) {
+            if (!s.ratings[item.videoId] || s.ratings[item.videoId] === 'none') {
+              s.ratings[item.videoId] = s.youtubeRatings[item.videoId] || 'none';
+            }
+          }
         } catch (_) {}
       }
       register(items);
@@ -1092,6 +1243,9 @@
       s.token = data.nextPageToken || null;
       s.loaded = true;
       loadChannels(items.map((v) => v.channelId));
+      if (!append && state.route?.name === 'shorts' && !state.route.params?.id && s.items.length) {
+        requestAnimationFrame(() => { scrollToShort(0, false); activateShort(0); });
+      }
     } catch (err) {
       if (!append) feedEl.innerHTML = emptyHtml('shorts', 'Не удалось загрузить Shorts', err.message);
       else toast(err.message);
@@ -1105,12 +1259,13 @@
     register([v]);
     const s = state.shorts;
     const existing = s.items.findIndex((x) => x.videoId === videoId);
-    if (existing >= 0) { scrollToShort(existing, false); return; }
+    if (existing >= 0) { scrollToShort(existing, false); setTimeout(() => activateShort(existing), 120); return; }
     s.items.unshift(v);
     feedEl.innerHTML = s.items.map(shortHtml).join('');
     qsa('.short', feedEl).forEach((n) => shortObserver.observe(n));
     s.active = -1;
     scrollToShort(0, false);
+    setTimeout(() => activateShort(0), 120);
   }
   const shortObserver = new IntersectionObserver((entries) => {
     entries.forEach((e) => { if (e.isIntersecting && e.intersectionRatio > .6) activateShort(Number(e.target.dataset.idx)); });
@@ -1133,14 +1288,14 @@
       if (s.active !== i) return;
       s.player = new YT.Player(holder.id, {
         videoId: v.videoId, host: 'https://www.youtube.com',
-        playerVars: { ...playerVars, autoplay: 1, loop: 1, playlist: v.videoId, controls: 1, modestbranding: 1 },
+        playerVars: { ...playerVars, autoplay: 1, mute: 1, playsinline: 1, loop: 1, playlist: v.videoId, controls: 1, modestbranding: 1 },
         events: {
-          onReady: (ev) => { try { ev.target.playVideo(); } catch (_) {} },
+          onReady: (ev) => { try { ev.target.mute(); ev.target.playVideo(); } catch (_) {} },
           onError: () => toast('Этот ролик нельзя воспроизвести во встроенном плеере'),
         },
       });
     } catch (_) {
-      holder.outerHTML = `<iframe class="short-player" src="https://www.youtube.com/embed/${encodeURIComponent(v.videoId)}?enablejsapi=1&playsinline=1&autoplay=1&loop=1&playlist=${encodeURIComponent(v.videoId)}&origin=${encodeURIComponent(location.origin)}" allow="autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen></iframe>`;
+      holder.outerHTML = `<iframe class="short-player" src="https://www.youtube.com/embed/${encodeURIComponent(v.videoId)}?enablejsapi=1&playsinline=1&autoplay=1&mute=1&loop=1&playlist=${encodeURIComponent(v.videoId)}&origin=${encodeURIComponent(location.origin)}" allow="autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen></iframe>`;
     }
     if (v.title) { api('/api/history', { method: 'POST', body: JSON.stringify(toPayload(v, 'shorts')) }).catch(() => {}); recordVideoEvent('open', v); }
     if (i >= s.items.length - 3) loadShorts(true);
@@ -1219,7 +1374,8 @@
     history: { title: 'История', sub: 'Видео, которые ты открывал в VideoHub', icon: 'history', path: '/api/history', layout: 'list', empty: 'История просмотров пуста' },
     'watch-later': { title: 'Смотреть позже', sub: 'Твой список VideoHub', icon: 'clock', path: '/api/watch-later', layout: 'grid', empty: 'Список «Смотреть позже» пуст' },
     favorites: { title: 'Избранное', sub: 'Сохранённые видео VideoHub', icon: 'star', path: '/api/favorites', layout: 'grid', empty: 'В избранном пока ничего нет' },
-    liked: { title: 'Понравившиеся', sub: 'Видео, которые тебе понравились на YouTube', icon: 'like', path: '/api/youtube/liked', layout: 'grid', oauth: true, empty: 'Понравившихся видео не найдено' },
+    liked: { title: 'Понравившиеся на YouTube', sub: 'Видео, которым ты поставил лайк на YouTube', icon: 'like', path: '/api/youtube/liked', layout: 'grid', oauth: true, empty: 'Понравившихся видео не найдено' },
+    'liked-videohub': { title: 'Понравившиеся в VideoHub', sub: 'Твои оценки внутри VideoHub', icon: 'like', path: '/api/reactions/liked', layout: 'grid', empty: 'Пока нет лайков в VideoHub' },
     subscriptions: { title: 'Подписки', sub: 'Каналы, на которые ты подписан на YouTube', icon: 'subs', oauth: true },
     playlists: { title: 'Плейлисты', sub: 'Коллекции VideoHub и плейлисты YouTube', icon: 'playlist' },
     'my-videos': { title: 'Мои видео', sub: 'Ролики, опубликованные на твоём YouTube-канале · только чтение', icon: 'library', path: '/api/youtube/my-videos', layout: 'grid', oauth: true, empty: 'На канале пока нет опубликованных видео' },
@@ -1268,19 +1424,20 @@
   $('feedMore').addEventListener('click', () => {
     const k = state.feed.kind;
     if (k === 'subscriptions') renderSubscriptions(true);
-    else if (k === 'channel') renderChannel(state.feed.params.channelId, true);
+    else if (k === 'channel') renderChannel(state.feed.params.channelId, true, state.feed.params.tab || 'videos');
     else if (k === 'playlist') renderPlaylist(state.feed.params.list, state.feed.params.title, true);
     else if (k === 'playlists') renderPlaylists(true);
     else loadFeedPage(k, true);
   });
 
-  async function renderChannel(channelId, append = false) {
+  async function renderChannel(channelId, append = false, tab = 'videos') {
     if (!CHANNEL_ID_RE.test(String(channelId || ''))) { location.hash = '#/'; return; }
+    if (!['videos', 'shorts', 'playlists'].includes(tab)) tab = 'videos';
     if (append && state.channelPage.loading) return;
-    if (!append && state.channelPage.loading && state.channelPage.channelId === channelId) return;
+    if (!append && state.channelPage.loading && state.channelPage.channelId === channelId && state.channelPage.tab === tab) return;
     if (!append) {
-      state.feed = { kind: 'channel', token: null, params: { channelId } };
-      state.channelPage = { channelId, profile: null, subscribed: null, loading: false };
+      state.feed = { kind: 'channel', token: null, params: { channelId, tab } };
+      state.channelPage = { channelId, profile: null, subscribed: null, loading: false, tab };
       $('feedTitle').textContent = 'Канал';
       $('feedSubtitle').textContent = '';
       $('feedChips').classList.add('hidden');
@@ -1291,16 +1448,26 @@
     state.channelPage.loading = true;
     try {
       const token = append ? state.feed.token : null;
-      const url = `/api/channel/${encodeURIComponent(channelId)}${token ? `?pageToken=${encodeURIComponent(token)}` : ''}`;
-      const data = await api(url);
-      if (state.route?.name !== 'channel' || state.route.params.id !== channelId) return;
+      const query = new URLSearchParams({ tab });
+      if (token) query.set('pageToken', token);
+      const data = await api(`/api/channel/${encodeURIComponent(channelId)}?${query.toString()}`);
+      if (state.route?.name !== 'channel' || state.route.params.id !== channelId || state.channelPage.tab !== tab) return;
       const profile = data.channel || {};
       state.channelPage.profile = profile;
+      if (state.googleConnected && !state.youtubeProfile) {
+        try { state.youtubeProfile = (await api('/api/youtube/me')).channel || null; } catch (_) {}
+      }
+      const ownChannel = !!state.youtubeProfile?.channelId && state.youtubeProfile.channelId === channelId;
       $('feedTitle').textContent = decodeEntities(profile.title || 'Канал');
       $('feedSubtitle').textContent = profile.subscriberCount
         ? `${Number(profile.subscriberCount).toLocaleString('ru-RU')} подписчиков` : 'Канал YouTube';
       const items = data.items || [];
-      register(items);
+      if (tab !== 'playlists') register(items);
+      const tabBar = `<nav class="channel-tabs" aria-label="Разделы канала">
+        <button type="button" data-channel-tab="videos" class="${tab === 'videos' ? 'active' : ''}">Видео</button>
+        <button type="button" data-channel-tab="shorts" class="${tab === 'shorts' ? 'active' : ''}">Shorts</button>
+        <button type="button" data-channel-tab="playlists" class="${tab === 'playlists' ? 'active' : ''}">Плейлисты</button>
+      </nav>`;
       const header = append ? '' : `<section class="channel-profile panel">
         <div class="channel-profile-top">
           ${profile.thumbnail ? `<img class="channel-profile-avatar" src="${esc(profile.thumbnail)}" alt="" referrerpolicy="no-referrer">` : `<div class="channel-profile-avatar lettered">${esc((profile.title || '?').trim()[0] || '?')}</div>`}
@@ -1308,21 +1475,51 @@
             <p>${profile.subscriberCount ? `${Number(profile.subscriberCount).toLocaleString('ru-RU')} подписчиков` : 'Канал YouTube'}</p>
             ${profile.handle ? `<small>${esc(profile.handle.startsWith('@') ? profile.handle : `@${profile.handle}`)}</small>` : ''}
           </div>
-          <button class="btn btn-primary" id="channelSubscribeBtn" type="button" ${!state.googleConnected ? '' : 'disabled'}>Проверяем подписку…</button>
+          <button class="btn ${ownChannel ? 'btn-tonal' : 'btn-primary'}" id="channelSubscribeBtn" type="button" ${ownChannel || state.googleConnected ? 'disabled' : ''}>${ownChannel ? 'Мой канал' : state.googleConnected ? 'Проверяем подписку…' : 'Подписаться'}</button>
         </div>
         ${profile.description ? `<p class="channel-profile-description">${esc(decodeEntities(profile.description))}</p>` : ''}
         <a class="channel-external" href="${ytChannelUrl(channelId)}" target="_blank" rel="noopener noreferrer">Открыть на YouTube ↗</a>
-      </section>`;
-      const grid = items.length ? `<div class="grid channel-video-grid">${items.map(cardHtml).join('')}</div>` : `<p class="muted">На канале пока нет доступных видео.</p>`;
+      </section>${tabBar}`;
       const body = $('feedBody');
-      if (!append) body.innerHTML = header + grid;
-      else body.querySelector('.channel-video-grid')?.insertAdjacentHTML('beforeend', items.map(cardHtml).join(''));
+      let content = data.notice ? `<div class="feed-note channel-data-notice">${esc(data.notice)}</div>` : '';
+      if (tab === 'playlists') {
+        content += items.length || data.nextPageToken
+          ? `<div class="playlist-grid channel-playlist-grid">${items.map((item) => playlistCard({
+              href: `#/playlist?list=${encodeURIComponent(item.playlistId)}&title=${encodeURIComponent(item.title || 'Плейлист')}`,
+              title: decodeEntities(item.title || 'Плейлист'), sub: `${decodeEntities(profile.title || 'Канал')} · ${item.itemCount || 0} видео`,
+              thumb: item.thumbnail, count: item.itemCount || 0,
+            })).join('')}</div>${!items.length ? '<p class="muted">На этой странице плейлисты не найдены. Загрузи следующую.</p>' : ''}`
+          : `<p class="muted">На канале нет общедоступных плейлистов.</p>`;
+      } else {
+        content += items.length || data.nextPageToken
+          ? `<div class="grid channel-video-grid">${items.map(cardHtml).join('')}</div>${!items.length ? '<p class="muted">На этой странице подходящих видео нет. Загрузи следующую.</p>' : ''}`
+          : `<p class="muted">${tab === 'shorts' ? 'Shorts на этом канале не найдены. YouTube Data API не предоставляет отдельный признак Shorts, поэтому VideoHub отбирает ролики длительностью до 3 минут.' : 'На канале пока нет доступных видео.'}</p>`;
+      }
+      if (!append) body.innerHTML = header + content;
+      else {
+        const selector = tab === 'playlists' ? '.channel-playlist-grid' : '.channel-video-grid';
+        const html = tab === 'playlists'
+          ? items.map((item) => playlistCard({
+              href: `#/playlist?list=${encodeURIComponent(item.playlistId)}&title=${encodeURIComponent(item.title || 'Плейлист')}`,
+              title: decodeEntities(item.title || 'Плейлист'), sub: `${decodeEntities(profile.title || 'Канал')} · ${item.itemCount || 0} видео`,
+              thumb: item.thumbnail, count: item.itemCount || 0,
+            })).join('')
+          : items.map(cardHtml).join('');
+        body.querySelector(selector)?.insertAdjacentHTML('beforeend', html);
+      }
+      if (!append) body.querySelectorAll('[data-channel-tab]').forEach((button) => {
+        button.addEventListener('click', () => {
+          location.hash = `#/channel/${encodeURIComponent(channelId)}?tab=${encodeURIComponent(button.dataset.channelTab)}`;
+        });
+      });
       state.feed.token = data.nextPageToken || null;
       $('feedMore').classList.toggle('hidden', !state.feed.token);
-      loadChannels(items.map((item) => item.channelId));
+      if (tab !== 'playlists') loadChannels(items.map((item) => item.channelId));
       if (!append) {
         const button = $('channelSubscribeBtn');
-        if (state.googleConnected) {
+        if (ownChannel) {
+          if (button) { button.textContent = 'Мой канал'; button.disabled = true; button.classList.add('btn-tonal'); }
+        } else if (state.googleConnected) {
           try {
             const status = await api(`/api/youtube/subscription-status?channel_id=${encodeURIComponent(channelId)}`);
             if (state.route?.name === 'channel' && state.route.params.id === channelId) {
@@ -1352,7 +1549,7 @@
       if (!append) $('feedBody').innerHTML = emptyHtml('subs', 'Не удалось открыть канал', err.message, '<a class="btn btn-tonal" href="#/">На главную</a>');
       else toast(err.message);
     } finally {
-      if (state.channelPage.channelId === channelId) state.channelPage.loading = false;
+      if (state.channelPage.channelId === channelId && state.channelPage.tab === tab) state.channelPage.loading = false;
     }
   }
 
@@ -1466,10 +1663,16 @@
     const body = $('feedBody');
     $('feedTitle').textContent = title || 'Плейлист';
     $('feedSubtitle').textContent = 'Плейлист YouTube';
-    if (!state.googleConnected) { body.innerHTML = connectPrompt(FEEDS.playlists); return; }
     if (!append) body.innerHTML = `<div class="list compact">${skeletonRows(6)}</div>`;
     try {
-      const data = await api(`/api/youtube/playlist-items?playlist_id=${encodeURIComponent(listId)}${append && state.feed.token ? `&page_token=${encodeURIComponent(state.feed.token)}` : ''}`);
+      const tokenParam = append && state.feed.token ? `?pageToken=${encodeURIComponent(state.feed.token)}` : '';
+      let data;
+      try {
+        data = await api(`/api/public/playlist/${encodeURIComponent(listId)}${tokenParam}`);
+      } catch (publicError) {
+        if (!state.googleConnected) throw publicError;
+        data = await api(`/api/youtube/playlist-items?playlist_id=${encodeURIComponent(listId)}${append && state.feed.token ? `&page_token=${encodeURIComponent(state.feed.token)}` : ''}`);
+      }
       const items = await enrichVideos(data.items || []);
       register(items);
       state.lastFeed = append ? state.lastFeed.concat(items) : items;
@@ -1485,14 +1688,28 @@
   // "You" hub (mobile library)
   async function renderYou() {
     const a = state.account;
-    $('youHead').innerHTML = a
-      ? `${accountAvatarMarkup(a, 'avatar avatar-xl')}<div><h1>${esc(a.display_name || a.username || 'Аккаунт')}</h1><span class="muted">${esc(a.username ? '@' + a.username : a.email || '')}</span><br><a class="btn btn-tonal" href="#/account">Управление аккаунтом</a></div>`
-      : `<span class="avatar avatar-xl">${icon('user')}</span><div><h1>Гость</h1><span class="muted">Войди, чтобы синхронизировать библиотеку</span><br><a class="btn btn-accent" href="#/account">Войти</a></div>`;
-    const shelves = [['history', '/api/history'], ['watch-later', '/api/watch-later'], ['favorites', '/api/favorites']];
+    let youtubeChannel = null;
+    if (state.googleConnected) {
+      try {
+        const profileData = await api('/api/youtube/me');
+        youtubeChannel = profileData.channel || null;
+        state.youtubeProfile = youtubeChannel;
+      } catch (_) {
+        youtubeChannel = state.youtubeProfile;
+      }
+    }
+    $('youHead').innerHTML = youtubeChannel
+      ? `${youtubeChannel.thumbnail ? `<img class="avatar avatar-xl" src="${esc(youtubeChannel.thumbnail)}" alt="" referrerpolicy="no-referrer">` : `<span class="avatar avatar-xl lettered">${esc((youtubeChannel.title || '?').trim()[0] || '?')}</span>`}<div><h1>${esc(decodeEntities(youtubeChannel.title || 'Мой канал'))}</h1><span class="muted">${esc(youtubeChannel.handle ? (youtubeChannel.handle.startsWith('@') ? youtubeChannel.handle : `@${youtubeChannel.handle}`) : 'Твой YouTube-канал')}</span><br><a class="btn btn-tonal" href="${appChannelUrl(youtubeChannel.channelId)}">Открыть мой канал</a> <a class="btn btn-outline" href="#/account">Аккаунт VideoHub</a></div>`
+      : state.googleConnected
+        ? `<span class="avatar avatar-xl">${icon('user')}</span><div><h1>Профиль YouTube недоступен</h1><span class="muted">Не удалось получить название и аватар канала. Данные Google не подставляются вместо YouTube.</span><br><a class="btn btn-tonal" href="#/account">Настройки подключения</a></div>`
+        : a
+          ? `${accountAvatarMarkup(a, 'avatar avatar-xl')}<div><h1>${esc(a.display_name || a.username || 'Аккаунт')}</h1><span class="muted">${esc(a.username ? '@' + a.username : a.email || '')}</span><br><a class="btn btn-tonal" href="#/account">Управление аккаунтом</a></div>`
+          : `<span class="avatar avatar-xl">${icon('user')}</span><div><h1>Гость</h1><span class="muted">Войди, чтобы синхронизировать библиотеку</span><br><a class="btn btn-accent" href="#/account">Войти</a></div>`;
+    const shelves = [['history', '/api/history'], ['watch-later', '/api/watch-later'], ['favorites', '/api/favorites'], ['liked-videohub', '/api/reactions/liked']];
     $('youShelves').innerHTML = shelves.map(([k]) => `<section class="shelf"><div class="shelf-head"><h2>${icon(FEEDS[k].icon)}${FEEDS[k].title}</h2><a class="btn btn-outline" href="#/feed/${k}">Все</a></div><div class="shelf-row" id="shelf-${k}"><div class="sk sk-thumb"></div><div class="sk sk-thumb"></div></div></section>`).join('')
       + `<section class="shelf"><div class="shelf-head"><h2>${icon('library')}Мои видео</h2><a class="btn btn-outline" href="#/feed/my-videos">Открыть</a></div><p class="muted">Твои опубликованные ролики на YouTube · только просмотр</p></section>`
       + `<section class="shelf"><div class="shelf-head"><h2>${icon('playlist')}Плейлисты</h2><a class="btn btn-outline" href="#/feed/playlists">Все</a></div></section>`
-      + `<section class="shelf"><div class="shelf-head"><h2>${icon('like')}Понравившиеся</h2><a class="btn btn-outline" href="#/feed/liked">Открыть</a></div></section>`;
+      + `<section class="shelf"><div class="shelf-head"><h2>${icon('like')}Понравившиеся на YouTube</h2><a class="btn btn-outline" href="#/feed/liked">Открыть</a></div></section>`;
     await Promise.all(shelves.map(async ([k, path]) => {
       try {
         const data = await api(path);
@@ -1561,6 +1778,7 @@
 
   async function refreshAccount() {
     const previousAccountId = state.account?.id || null;
+    const previousGoogleConnected = state.googleConnected;
     try {
       const data = await api('/api/account');
       state.account = data.authenticated ? data.account : null;
@@ -1571,12 +1789,20 @@
     } catch (err) {
       state.account = null; state.connections = []; state.googleConnected = false; state.googleWriteEnabled = false;
     }
-    if (previousAccountId !== (state.account?.id || null)) {
+    if (previousAccountId !== (state.account?.id || null) || previousGoogleConnected !== state.googleConnected) {
       state.subs = null;
+      state.youtubeProfile = null;
       state.shorts.ratings = {};
+      state.shorts.youtubeRatings = {};
+      state.shorts.reactions = {};
     }
-    if (!state.googleConnected) state.subs = null;
+    if (!state.googleConnected) { state.subs = null; state.youtubeProfile = null; }
+    if (state.googleConnected && !state.youtubeProfile) {
+      try { state.youtubeProfile = (await api('/api/youtube/me')).channel || null; } catch (_) {}
+    }
+    if (!previousAccountId && state.account) playIntro();
     paintAccount();
+    if (state.route?.name === 'you') renderYou();
     if (previousAccountId !== (state.account?.id || null)) {
       state.home.items = []; state.home.token = null;
       if (state.route?.name === 'home') {
@@ -1605,21 +1831,33 @@
       : esc((name[0] || '?').toUpperCase());
     return `<span class="${classes}${image.startsWith('<img') ? '' : ' lettered'}">${image}</span>`;
   }
+  // Name and avatar shown in the top bar, menu and profile. When a YouTube channel is
+  // connected, use that channel. The Google/Gmail profile is never shown here.
+  function identityOf(a) {
+    const yt = state.googleConnected ? state.youtubeProfile : null;
+    if (yt?.title) {
+      const title = decodeEntities(yt.title);
+      const handle = yt.handle ? (yt.handle.startsWith('@') ? yt.handle : `@${yt.handle}`) : '';
+      return { name: title, sub: handle, avatarSource: { display_name: title, avatar_url: yt.thumbnail || '' } };
+    }
+    const handle = a.username || '';
+    return { name: handle || 'Аккаунт', sub: handle ? `@${handle}` : '', avatarSource: { display_name: handle || 'Аккаунт', avatar_url: '' } };
+  }
   function paintAccount() {
     const a = state.account;
     $('accountSignedOut').classList.toggle('hidden', !!a);
     $('accountSignedIn').classList.toggle('hidden', !a);
     $('menuLogout').classList.toggle('hidden', !a);
-    const name = a ? (a.display_name || a.username || 'Аккаунт') : 'Гость';
-    $('topAvatar').outerHTML = accountAvatarMarkup(a, 'avatar').replace('class="avatar', 'id="topAvatar" class="avatar');
-    $('menuAvatar').outerHTML = accountAvatarMarkup(a, 'avatar avatar-lg').replace('class="avatar', 'id="menuAvatar" class="avatar');
-    $('menuName').textContent = name;
-    $('menuSub').textContent = a ? (a.username ? `@${a.username}` : a.email || '') : 'Войди, чтобы синхронизировать';
+    const who = a ? identityOf(a) : { name: 'Гость', sub: 'Войди, чтобы синхронизировать', avatarSource: null };
+    $('topAvatar').outerHTML = accountAvatarMarkup(who.avatarSource, 'avatar').replace('class="avatar', 'id="topAvatar" class="avatar');
+    $('menuAvatar').outerHTML = accountAvatarMarkup(who.avatarSource, 'avatar avatar-lg').replace('class="avatar', 'id="menuAvatar" class="avatar');
+    $('menuName').textContent = who.name;
+    $('menuSub').textContent = who.sub;
     if (!a) return;
-    $('profileAvatar').outerHTML = accountAvatarMarkup(a, 'avatar avatar-xl').replace('class="avatar', 'id="profileAvatar" class="avatar');
-    $('profileName').textContent = name;
+    $('profileAvatar').outerHTML = accountAvatarMarkup(who.avatarSource, 'avatar avatar-xl').replace('class="avatar', 'id="profileAvatar" class="avatar');
+    $('profileName').textContent = who.name;
     $('profileUsername').textContent = a.username ? `Имя пользователя: @${a.username}` : 'Имя пользователя не задано';
-    $('profileEmail').textContent = a.email || 'Аккаунт VideoHub · синхронизация включена';
+    $('profileEmail').textContent = who.sub || 'Аккаунт VideoHub · синхронизация включена';
     $('connectionList').innerHTML = state.connections.length ? state.connections.map((c) => `
       <div class="conn">${c.provider === 'google' ? GOOGLE_SVG : APPLE_SVG}
       <span><b>${c.provider === 'google' ? 'Google / YouTube' : 'Apple'}</b><small>${esc(c.email || c.display_name || 'Подключено')}</small></span>
@@ -1681,7 +1919,8 @@
     document.body.classList.remove('search-active');
 
     // leaving pages that own players
-    if (prev?.name === 'watch' && route.name !== 'watch') { stopWatchTracking(); stopMain(); }
+    if (prev?.name === 'watch' && route.name !== 'watch') { stopWatchTracking(); stopMain(); renderLiveChat(null); }
+    $('channelSearchForm').classList.toggle('hidden', route.name !== 'channel');
     if (prev?.name === 'shorts' && route.name !== 'shorts') deactivateShort();
 
     const visibleView = route.name === 'channel' ? 'feed' : route.name;
@@ -1689,7 +1928,7 @@
     document.body.classList.toggle('route-watch', route.name === 'watch');
     document.body.classList.toggle('route-shorts', route.name === 'shorts');
     const key = navKey(route);
-    const mobileYou = ['history', 'watch-later', 'favorites', 'liked', 'playlists', 'my-videos', 'account', 'you'].includes(key);
+    const mobileYou = ['history', 'watch-later', 'favorites', 'liked', 'liked-videohub', 'playlists', 'my-videos', 'account', 'you'].includes(key);
     qsa('[data-route]').forEach((a) => a.classList.toggle('active', a.dataset.route === key || (a.classList.contains('bn-item') && a.dataset.route === 'you' && mobileYou)));
     if (route.name !== 'watch') document.title = 'VideoHub';
 
@@ -1701,10 +1940,14 @@
         if (!state.home.items.length && !state.home.loading) loadHome('', '');
         else state.lastFeed = state.home.items;
         break;
-      case 'results':
-        if (route.params.q && (route.params.q !== state.results.q || !state.results.items.length)) runSearch(route.params.q);
+      case 'results': {
+        const channel = CHANNEL_ID_RE.test(route.params.channel || '') ? route.params.channel : '';
+        const scopeChanged = channel !== (state.results.channel || '');
+        state.results.channel = channel;
+        if (route.params.q && (route.params.q !== state.results.q || scopeChanged || !state.results.items.length)) runSearch(route.params.q);
         else state.lastFeed = state.results.items;
         break;
+      }
       case 'watch':
         if (route.params.v && /^[A-Za-z0-9_-]{11}$/.test(route.params.v)) {
           if (state.watch.video?.videoId !== route.params.v || prev?.name !== 'watch') openWatch(route.params.v);
@@ -1714,14 +1957,18 @@
         const id = route.params.id && /^[A-Za-z0-9_-]{11}$/.test(route.params.id) ? route.params.id : null;
         const fromSelf = prev?.name === 'shorts';
         if (fromSelf) break; // URL updated by the feed itself
-        if (!state.shorts.loaded) loadShorts(false).then(() => { if (id && !state.shorts.items.some((x) => x.videoId === id)) insertShortFirst(id); else if (id) scrollToShort(state.shorts.items.findIndex((x) => x.videoId === id), false); });
+        if (!state.shorts.loaded) loadShorts(false).then(() => {
+          if (id && !state.shorts.items.some((x) => x.videoId === id)) insertShortFirst(id);
+          else if (id) { const idx = state.shorts.items.findIndex((x) => x.videoId === id); scrollToShort(idx, false); setTimeout(() => activateShort(idx), 120); }
+          else if (state.shorts.items.length) { scrollToShort(0, false); setTimeout(() => activateShort(0), 120); }
+        });
         else if (id) insertShortFirst(id);
-        else { state.shorts.active = -1; const idx = Math.max(0, currentShortIndex()); setTimeout(() => activateShort(idx), 60); }
+        else { const idx = Math.max(0, currentShortIndex()); scrollToShort(idx, false); setTimeout(() => activateShort(idx), 120); }
         setTimeout(() => feedEl.focus({ preventScroll: true }), 50);
         break;
       }
       case 'feed': renderFeed(route.params.kind, route.params); window.scrollTo({ top: 0 }); break;
-      case 'channel': renderChannel(route.params.id, false); break;
+      case 'channel': renderChannel(route.params.id, false, route.params.tab || 'videos'); break;
       case 'you': if (!mqMobile.matches) { location.replace('#/feed/history'); return; } renderYou(); break;
       case 'account': refreshAccount(); window.scrollTo({ top: 0 }); break;
       default: break;

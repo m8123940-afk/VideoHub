@@ -158,6 +158,11 @@ async def _start_oauth(provider: str, request: Request, handoff: bool = False):
     nonce = secrets.token_urlsafe(32)
     account_id = optional_account(request)
     source_user = current_user(request)
+    # Ask for consent only when this account has no stored offline refresh token.
+    # Once offline access is saved, ordinary reconnects avoid an unnecessary chooser/consent screen.
+    from .db import get_account_oauth
+    linked_google = get_account_oauth(account_id, "google") if account_id else None
+    needs_offline_consent = not linked_google or not linked_google.get("refresh_token_enc")
     # Store only identifiers and a nonce; no credentials are placed in the browser URL except state.
     from .db import save_oauth_state
     save_oauth_state(state, provider, nonce, account_id, source_user)
@@ -179,8 +184,9 @@ async def _start_oauth(provider: str, request: Request, handoff: bool = False):
             "nonce": nonce,
             "access_type": "offline",
             "include_granted_scopes": "true",
-            "prompt": "consent select_account",
         }
+        if needs_offline_consent:
+            params["prompt"] = "consent"
         if handoff and source_user:
             from .db import create_handoff
             create_handoff(state, source_user)
@@ -293,6 +299,9 @@ async def _google_callback(code: str, state: str, request: Request):
     save_oauth_account("google", str(info["sub"]), account_id, info.get("email"), info.get("name"),
                        encrypt_token(token_data.get("access_token")), encrypt_token(token_data.get("refresh_token")),
                        time.time() + int(token_data.get("expires_in", 3600)), token_data.get("scope", ""))
+    from .db import invalidate_cache_prefix
+    invalidate_cache_prefix(f"youtube-my-channel-v1::{account_id}")
+    invalidate_cache_prefix(f"youtube-subscriptions::{account_id}::")
     return _finish(request, state, account_id)
 
 
@@ -431,6 +440,52 @@ async def youtube_subscriptions(request: Request, page_token: str | None = None)
     payload = {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
     set_cache(cache_key, payload, 300)
     return payload
+
+
+@router.get("/api/youtube/me")
+async def youtube_my_channel(request: Request):
+    """Return the signed-in YouTube channel identity, not the Google account profile."""
+    from .security import current_user
+    user_id = current_user(request)
+    cache_key = f"youtube-my-channel-v1::{user_id}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    token, _linked = await google_access_token(user_id)
+    _reserve_youtube_call(user_id, "channels.list", 1)
+    async with httpx.AsyncClient(timeout=20) as client:
+        response = await client.get(
+            "https://www.googleapis.com/youtube/v3/channels",
+            params={"part": "snippet,statistics,contentDetails", "mine": "true", "maxResults": 5},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        data = response.json()
+    if response.is_error:
+        raise HTTPException(status_code=502, detail="Не удалось получить профиль YouTube-канала.")
+    rows = data.get("items", [])
+    if not rows:
+        result = {"connected": True, "channel": None, "notice": "У этого Google-аккаунта не найден YouTube-канал."}
+    else:
+        row = rows[0]
+        snippet = row.get("snippet", {})
+        stats = row.get("statistics", {})
+        thumbs = snippet.get("thumbnails", {})
+        result = {
+            "connected": True,
+            "channel": {
+                "channelId": row.get("id", ""),
+                "title": snippet.get("title", "Мой канал"),
+                "description": snippet.get("description", ""),
+                "handle": snippet.get("customUrl", ""),
+                "thumbnail": (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", ""),
+                "subscriberCount": None if stats.get("hiddenSubscriberCount") else stats.get("subscriberCount"),
+                "videoCount": stats.get("videoCount"),
+                "viewCount": stats.get("viewCount"),
+                "uploadsPlaylistId": row.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads"),
+            },
+        }
+    set_cache(cache_key, result, 300)
+    return result
 
 
 @router.get("/api/youtube/subscription-status")

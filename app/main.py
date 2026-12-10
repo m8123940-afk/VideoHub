@@ -29,6 +29,10 @@ from .db import (
     save_recommendation_event,
     get_recommendation_signals,
     get_recently_exposed_video_ids,
+    get_history_video_ids,
+    set_video_reaction,
+    get_video_reaction_summary,
+    list_video_reactions,
     get_recommendation_cursor,
     set_recommendation_cursor,
     get_youtube_quota_status,
@@ -49,7 +53,24 @@ POLICY_VERSION = "2026-12-10"
 async def require_policy_acceptance(request: Request, call_next):
     if request.url.path.startswith("/api/") and request.headers.get("X-VideoHub-Policy") != POLICY_VERSION:
         return JSONResponse({"detail": "Сначала прими Политику конфиденциальности VideoHub."}, status_code=428)
-    return await call_next(request)
+    response = await call_next(request)
+    # Sliding renewal: keep a valid login alive across ordinary reloads and visits.
+    # The token itself remains unchanged and HttpOnly; no credentials enter JS storage.
+    cookie = request.cookies.get(settings.session_cookie, "")
+    if cookie and request.url.path in {"/", "/api/account"}:
+        try:
+            from .security import token_hash
+            from .db import renew_session
+            new_expiry = time.time() + settings.session_days * 86400
+            if renew_session(token_hash(cookie), new_expiry):
+                response.set_cookie(
+                    settings.session_cookie, cookie, max_age=settings.session_days * 86400,
+                    httponly=True, secure=request.url.scheme == "https", samesite="lax", path="/",
+                )
+        except Exception:
+            # Session renewal must never make an otherwise successful request fail.
+            pass
+    return response
 
 
 @app.on_event("startup")
@@ -99,11 +120,24 @@ async def status(user_id: str = Depends(current_user)) -> dict[str, Any]:
     }
 
 
+def _published_after(window: str) -> str:
+    """RFC 3339 timestamp for YouTube's publishedAfter filter."""
+    from datetime import datetime, timedelta, timezone
+    spans = {"hour": timedelta(hours=1), "today": timedelta(days=1),
+             "week": timedelta(days=7), "month": timedelta(days=30), "year": timedelta(days=365)}
+    return (datetime.now(timezone.utc) - spans[window]).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @app.get("/api/search")
 async def search_videos(
     q: str = Query(min_length=2, max_length=100),
     page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
     kind: str = Query(default="videos", pattern="^(videos|shorts)$"),
+    order: str = Query(default="relevance", pattern="^(relevance|date|viewCount|rating)$"),
+    published: str = Query(default="any", pattern="^(any|hour|today|week|month|year)$"),
+    duration: str = Query(default="any", pattern="^(any|short|medium|long)$"),
+    live: str = Query(default="any", pattern="^(any|live)$"),
+    channel_id: str | None = Query(default=None, alias="channelId", pattern="^UC[A-Za-z0-9_-]{22}$"),
     user_id: str = Depends(current_user),
 ) -> dict[str, Any]:
     if not settings.youtube_api_key:
@@ -117,7 +151,8 @@ async def search_videos(
 
     # Cache only raw shared YouTube candidates. Never cache a user's ranked order
     # under a project-wide key: ranking is always performed separately per account.
-    cache_key = f"search-candidates::{kind}::{clean_query.casefold()}::{page_token or 'first'}"
+    filters = f"{order}|{published}|{duration}|{live}|{channel_id or ''}"
+    cache_key = f"search-candidates::{kind}::{clean_query.casefold()}::{filters}::{page_token or 'first'}"
     candidate_payload = get_cache(cache_key)
     cache_hit = candidate_payload is not None
     quota: dict[str, int] | None = None
@@ -137,6 +172,15 @@ async def search_videos(
             "part": "snippet", "q": clean_query, "type": "video", "maxResults": 24,
             "safeSearch": "strict", "key": settings.youtube_api_key,
         }
+        params["order"] = order
+        if published != "any":
+            params["publishedAfter"] = _published_after(published)
+        if duration != "any" and kind != "shorts":
+            params["videoDuration"] = duration
+        if live == "live":
+            params["eventType"] = "live"
+        if channel_id:
+            params["channelId"] = channel_id
         if kind == "shorts":
             # The API has no Shorts-only filter; this remains an approximation.
             params["videoDuration"] = "short"
@@ -211,6 +255,50 @@ async def search_videos(
     }
 
 
+class ReactionPayload(BaseModel):
+    videoId: str = Field(min_length=11, max_length=11)
+    rating: str = Field(pattern="^(like|dislike|none)$")
+    video: dict[str, Any] = Field(default_factory=dict)
+
+
+@app.get("/api/reactions")
+async def get_reactions(ids: str = Query(min_length=11, max_length=600), user_id: str = Depends(current_user)) -> dict[str, Any]:
+    ids_list = [value for value in dict.fromkeys(ids.split(",")) if VIDEO_ID_RE.fullmatch(value)][:50]
+    if not ids_list:
+        raise HTTPException(status_code=400, detail="Некорректные ID видео.")
+    return {"items": get_video_reaction_summary(user_id, ids_list), "source": "VideoHub"}
+
+
+@app.get("/api/reactions/liked")
+async def liked_video_reactions(user_id: str = Depends(current_user)) -> dict[str, Any]:
+    return {"items": list_video_reactions(user_id, "like", 200), "source": "VideoHub"}
+
+
+@app.post("/api/reactions")
+async def save_reaction(payload: ReactionPayload, user_id: str = Depends(current_user)) -> dict[str, Any]:
+    if not VIDEO_ID_RE.fullmatch(payload.videoId):
+        raise HTTPException(status_code=400, detail="Некорректный ID видео.")
+    raw = payload.video if isinstance(payload.video, dict) else {}
+    item = {
+        "videoId": payload.videoId,
+        "title": str(raw.get("title") or "Видео")[:300],
+        "description": str(raw.get("description") or "")[:1000],
+        "channelTitle": str(raw.get("channelTitle") or "Канал YouTube")[:200],
+        "channelId": str(raw.get("channelId") or "")[:30],
+        "categoryId": str(raw.get("categoryId") or "")[:3],
+        "publishedAt": str(raw.get("publishedAt") or "")[:40],
+        "thumbnail": str(raw.get("thumbnail") or "")[:1000],
+        "kind": raw.get("kind") if raw.get("kind") in {"videos", "shorts"} else "videos",
+    }
+    set_video_reaction(user_id, payload.videoId, payload.rating, item)
+    event_type = {"like": "liked", "dislike": "disliked", "none": "rating_removed"}[payload.rating]
+    save_recommendation_event(user_id, event_type, item)
+    summary = get_video_reaction_summary(user_id, [payload.videoId]).get(
+        payload.videoId, {"likes": 0, "dislikes": 0, "rating": "none"}
+    )
+    return {"ok": True, **summary, "source": "VideoHub"}
+
+
 class VideoPayload(BaseModel):
     videoId: str = Field(min_length=11, max_length=11)
     title: str = Field(default="Видео", max_length=300)
@@ -230,7 +318,7 @@ class VideoPayload(BaseModel):
 
 
 class VideoEventPayload(BaseModel):
-    eventType: str = Field(pattern="^(impression|open|watch_progress|completed|skipped|liked|disliked|not_interested)$")
+    eventType: str = Field(pattern="^(impression|open|watch_progress|completed|skipped|liked|disliked|not_interested|channel_not_interested)$")
     video: VideoPayload
     watchSeconds: float = Field(default=0, ge=0, le=86400)
     durationSeconds: float = Field(default=0, ge=0, le=86400)
@@ -353,6 +441,14 @@ def _thumb(snippet: dict[str, Any]) -> str:
             or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
 
 
+def _duration_seconds(value: str) -> int:
+    match = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(value or ""))
+    if not match:
+        return 0
+    hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds
+
+
 def _video_row(row: dict[str, Any]) -> dict[str, Any]:
     snippet = row.get("snippet", {})
     stats = row.get("statistics", {})
@@ -435,7 +531,10 @@ async def recommendations(
     # Exposure history is consulted before candidate discovery so a refresh can
     # automatically move to the next cached search pages when the first page is
     # mostly exhausted for this user.
-    seen_ids = get_recently_exposed_video_ids(user_id, days=4)
+    seen_ids = get_recently_exposed_video_ids(user_id, days=7)
+    # A video already watched in the past is not a discovery candidate again.
+    # This catches legacy history from before the recommendation-event system existed.
+    watched_ids = get_history_video_ids(user_id)
 
     # Search candidates are cached without any user-specific ranking. This shares
     # expensive discovery results safely while each account receives its own ranking.
@@ -677,9 +776,20 @@ async def recommendations(
             candidates = [{**item, **{k: v for k, v in detail_map.get(item.get("videoId"), {}).items() if v not in (None, "")}}
                           for item in candidates]
 
+    ignored_channels = profile.get("ignoredChannels", set())
+    available_fresh = {
+        str(item.get("videoId")) for item in candidates
+        if item.get("videoId")
+        and str(item.get("videoId")) not in watched_ids | seen_ids
+        and str(item.get("channelId") or "") not in ignored_channels
+    }
+    # If we have a healthy pool, avoid showing any card already surfaced in the
+    # recent week. When the pool is thin, keep seen items as a low-score fallback.
+    suppress_recent = seen_ids if len(available_fresh) >= 12 else set()
     ranked = rank_candidates(
         candidates, signals, seen_ids=seen_ids, limit=24,
         seed=f"{user_id}:{time.time_ns()}:{chosen_topic}",
+        exclude_ids=watched_ids | suppress_recent,
     )
     for item in ranked:
         save_recommendation_event(user_id, "impression", item)
@@ -713,6 +823,7 @@ async def video_details(ids: str = Query(min_length=11, max_length=600), user_id
 @app.get("/api/channel/{channel_id}")
 async def channel_page_data(
     channel_id: str,
+    tab: str = Query(default="videos", pattern="^(videos|shorts|playlists)$"),
     page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
     user_id: str = Depends(current_user),
 ) -> dict[str, Any]:
@@ -743,13 +854,100 @@ async def channel_page_data(
         }
         set_cache(profile_key, profile, 3600)
 
+    if tab == "playlists":
+        cache_key = f"channel-playlists-v1::{channel_id}::{page_token or 'first'}"
+        cached = get_cache(cache_key)
+        if cached is not None:
+            return {"channel": profile, **cached, "tab": tab}
+        params: dict[str, Any] = {"part": "snippet,contentDetails", "channelId": channel_id, "maxResults": 24}
+        if page_token:
+            params["pageToken"] = page_token
+        data = await _youtube_get("playlists", params, user_id)
+        items = []
+        for row in data.get("items", []):
+            snippet = row.get("snippet", {})
+            thumbs = snippet.get("thumbnails", {})
+            thumb = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
+            items.append({
+                "playlistId": row.get("id"),
+                "title": snippet.get("title", "Плейлист"),
+                "description": snippet.get("description", ""),
+                "thumbnail": thumb,
+                "itemCount": row.get("contentDetails", {}).get("itemCount", 0),
+                "channelTitle": profile.get("title", "Канал YouTube"),
+            })
+        payload = {"items": items, "nextPageToken": data.get("nextPageToken")}
+        set_cache(cache_key, payload, 900)
+        return {"channel": profile, **payload, "tab": tab}
+
     playlist_id = profile.get("uploadsPlaylistId")
     if not playlist_id:
-        return {"channel": profile, "items": [], "nextPageToken": None}
-    videos_key = f"channel-uploads-v2::{playlist_id}::{page_token or 'first'}"
+        return {"channel": profile, "items": [], "nextPageToken": None, "tab": tab}
+    videos_key = f"channel-uploads-v4::{tab}::{playlist_id}::{page_token or 'first'}"
     cached = get_cache(videos_key)
     if cached is not None:
-        return {"channel": profile, **cached}
+        return {"channel": profile, **cached, "tab": tab}
+    params: dict[str, Any] = {"part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": 30}
+    if page_token:
+        params["pageToken"] = page_token
+    data = await _youtube_get("playlistItems", params, user_id)
+    raw_items = []
+    for row in data.get("items", []):
+        snippet = row.get("snippet", {})
+        content = row.get("contentDetails", {})
+        video_id = content.get("videoId") or snippet.get("resourceId", {}).get("videoId")
+        if not video_id or snippet.get("title") in {"Private video", "Deleted video"}:
+            continue
+        thumbs = snippet.get("thumbnails", {})
+        thumb = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
+        raw_items.append({
+            "videoId": video_id, "title": snippet.get("title", "Видео"),
+            "description": snippet.get("description", ""),
+            "channelTitle": profile.get("title", "Канал YouTube"),
+            "channelId": channel_id,
+            "publishedAt": content.get("videoPublishedAt") or snippet.get("publishedAt", ""),
+            "thumbnail": thumb, "kind": "shorts" if tab == "shorts" else "videos",
+        })
+
+    if raw_items:
+        ids = [item["videoId"] for item in raw_items][:50]
+        details = await _youtube_get("videos", {
+            "part": "snippet,contentDetails,statistics", "id": ",".join(ids), "hl": "ru",
+        }, user_id)
+        detail_map = {str(row.get("id")): row for row in details.get("items", [])}
+        # The YouTube Data API does not expose a definitive Shorts flag or
+        # aspect ratio. Keep the channel tabs distinct using the current <=180s
+        # Shorts length limit as a transparent approximation.
+        separated_items = []
+        for item in raw_items:
+            row = detail_map.get(item["videoId"])
+            if not row:
+                continue
+            seconds = _duration_seconds(row.get("contentDetails", {}).get("duration", ""))
+            if tab == "shorts" and 0 < seconds <= 180:
+                separated_items.append(_video_row(row) | {"kind": "shorts"})
+            elif tab == "videos" and seconds > 180:
+                separated_items.append(_video_row(row) | {"kind": "videos"})
+        raw_items = separated_items
+
+    payload = {"items": raw_items, "nextPageToken": data.get("nextPageToken"),
+               "notice": "VideoHub разделяет Видео и Shorts приблизительно по длительности: ролики до 3 минут попадают в Shorts. YouTube Data API не отдаёт отдельный признак Shorts или ориентацию кадра." if tab in {"shorts", "videos"} else None}
+    set_cache(videos_key, payload, 900)
+    return {"channel": profile, **payload, "tab": tab}
+
+
+@app.get("/api/public/playlist/{playlist_id}")
+async def public_playlist_items(
+    playlist_id: str,
+    page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
+    user_id: str = Depends(current_user),
+) -> dict[str, Any]:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{10,64}", playlist_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID плейлиста.")
+    cache_key = f"public-playlist-v1::{playlist_id}::{page_token or 'first'}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
     params: dict[str, Any] = {"part": "snippet,contentDetails", "playlistId": playlist_id, "maxResults": 24}
     if page_token:
         params["pageToken"] = page_token
@@ -759,23 +957,21 @@ async def channel_page_data(
         snippet = row.get("snippet", {})
         content = row.get("contentDetails", {})
         video_id = content.get("videoId") or snippet.get("resourceId", {}).get("videoId")
-        if not video_id:
+        if not video_id or snippet.get("title") in {"Private video", "Deleted video"}:
             continue
-        thumbnails = snippet.get("thumbnails", {})
-        thumb = (thumbnails.get("high") or thumbnails.get("medium") or thumbnails.get("default") or {}).get("url", "")
+        thumbs = snippet.get("thumbnails", {})
+        thumb = (thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}).get("url", "")
         items.append({
-            "videoId": video_id,
-            "title": snippet.get("title", "Видео"),
+            "videoId": video_id, "title": snippet.get("title", "Видео"),
             "description": snippet.get("description", ""),
-            "channelTitle": profile.get("title", "Канал YouTube"),
-            "channelId": channel_id,
+            "channelTitle": snippet.get("videoOwnerChannelTitle") or snippet.get("channelTitle", "YouTube"),
+            "channelId": snippet.get("videoOwnerChannelId") or "",
             "publishedAt": content.get("videoPublishedAt") or snippet.get("publishedAt", ""),
             "thumbnail": thumb,
-            "kind": "videos",
         })
-    payload = {"items": items, "nextPageToken": data.get("nextPageToken")}
-    set_cache(videos_key, payload, 900)
-    return {"channel": profile, **payload}
+    payload = {"items": items, "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
+    set_cache(cache_key, payload, 900)
+    return payload
 
 
 @app.get("/api/channels")

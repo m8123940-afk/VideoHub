@@ -30,7 +30,7 @@ def _tokens(value: Any) -> list[str]:
     return [word.casefold() for word in TOKEN_RE.findall(str(value)) if word.casefold() not in STOP_WORDS]
 
 
-def _decay(created_at: float, half_life_days: float = 45.0) -> float:
+def _decay(created_at: float, half_life_days: float = 30.0) -> float:
     age_days = max(0.0, (time.time() - float(created_at or 0)) / 86400.0)
     return math.exp(-math.log(2) * age_days / half_life_days)
 
@@ -58,6 +58,7 @@ def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
     negative_categories: Counter[str] = Counter()
     liked_ids: set[str] = set()
     disliked_ids: set[str] = set()
+    ignored_channels: set[str] = set()
     recently_watched: set[str] = set()
     latest_watch_activity: dict[str, float] = {}
     watch_totals: dict[str, dict[str, float]] = defaultdict(lambda: {"watched": 0.0, "duration": 0.0})
@@ -65,7 +66,7 @@ def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
 
     # Searches are useful intent signals, but their value fades with time.
     for row in signals.get("searches", []):
-        age = _decay(float(row.get("last_used") or 0), 60)
+        age = _decay(float(row.get("last_used") or 0), 24)
         uses = min(5.0, max(1.0, float(row.get("uses") or 1)))
         weight = (1.5 + math.log1p(uses)) * age
         for word in _tokens(row.get("query")):
@@ -84,8 +85,12 @@ def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
         created_at = float(row.get("created_at") or 0)
         newest_event[video_id] = max(newest_event.get(video_id, 0), created_at)
         event_type = str(row.get("event_type") or "")
-        decay = _decay(created_at, 55)
-        if event_type in {"open", "watch_progress", "completed", "skipped"}:
+        decay = _decay(created_at, 32)
+        if event_type == "channel_not_interested":
+            channel_id = str(item.get("channelId") or "")
+            if channel_id:
+                ignored_channels.add(channel_id)
+        if event_type in {"watch_progress", "completed", "skipped"}:
             latest_watch_activity[video_id] = max(latest_watch_activity.get(video_id, 0), created_at)
         if event_type == "watch_progress":
             watch_totals[video_id]["watched"] += max(0.0, float(row.get("watch_seconds") or 0))
@@ -102,8 +107,6 @@ def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
             event_strength[video_id]["completed"] = max(event_strength[video_id]["completed"], 6.0 * decay)
         elif event_type == "skipped":
             event_strength[video_id]["skipped"] = max(event_strength[video_id]["skipped"], 4.0 * decay)
-        elif event_type == "open":
-            event_strength[video_id]["open"] = max(event_strength[video_id]["open"], 0.5 * decay)
 
     for video_id, (rating, decay, _created_at) in latest_rating.items():
         if rating == "liked":
@@ -120,7 +123,7 @@ def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
                 disliked_channels[channel_id] += 3.5 * decay
 
     for video_id, item in video_docs.items():
-        decay = _decay(newest_event.get(video_id, 0), 55)
+        decay = _decay(newest_event.get(video_id, 0), 32)
         strengths = event_strength[video_id]
         watched = watch_totals[video_id]["watched"]
         duration = watch_totals[video_id]["duration"]
@@ -128,7 +131,7 @@ def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
         watch_weight = min(5.0, (watched / 30.0)) * decay
         positive_weight = (
             strengths.get("liked", 0) + strengths.get("completed", 0)
-            + max(0.0, ratio - 0.15) * 4.0 * decay + watch_weight + strengths.get("open", 0)
+            + max(0.0, ratio - 0.15) * 5.0 * decay + watch_weight
         )
         negative_weight = strengths.get("disliked", 0) + strengths.get("not_interested", 0) + strengths.get("skipped", 0)
         if latest_watch_activity.get(video_id, 0) > time.time() - 21 * 86400:
@@ -145,6 +148,18 @@ def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
                 negative_categories[category_id] += min(10.0, negative_weight)
         if video_id in liked_ids:
             liked_documents.append(item)
+
+    # Recent legacy history can seed the model after an upgrade. It is weak and
+    # decays quickly; old history remains a suppression list, not a stale interest.
+    for row in signals.get("history", []):
+        try:
+            item = json.loads(row.get("item_json") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            item = {}
+        if isinstance(item, dict):
+            weight = 0.65 * _decay(float(row.get("watched_at") or 0), 24)
+            if weight >= 0.04:
+                _add_document_terms(positive, item, weight)
 
     # Personal collections carry a clear but smaller preference signal than an explicit rating.
     for item in signals.get("favorites", []):
@@ -164,6 +179,7 @@ def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
         "negativeCategories": negative_categories,
         "likedChannels": liked_channels,
         "dislikedChannels": disliked_channels,
+        "ignoredChannels": ignored_channels,
         "subscribedChannels": subscribed_channels,
         "likedIds": liked_ids,
         "dislikedIds": disliked_ids,
@@ -186,7 +202,7 @@ def _add_document_terms(counter: Counter[str], item: dict[str, Any], weight: flo
 
 
 def choose_topic(signals: dict[str, Any], profile: dict[str, Any]) -> str:
-    """Choose a useful topic phrase from recent intent, then learned interests."""
+    """Choose current intent, otherwise blend the strongest learned interests."""
     searches = signals.get("searches", [])
     best_phrase = ""
     best_score = 0.0
@@ -194,14 +210,20 @@ def choose_topic(signals: dict[str, Any], profile: dict[str, Any]) -> str:
         phrase = " ".join(str(row.get("query") or "").split()).strip()
         if not phrase:
             continue
+        last_used = float(row.get("last_used") or 0)
+        age_days = max(0.0, (time.time() - last_used) / 86400.0)
         uses = min(8.0, max(1.0, float(row.get("uses") or 1)))
-        score = (1.0 + math.log1p(uses)) * _decay(float(row.get("last_used") or 0), 35)
+        score = (1.0 + math.log1p(uses)) * _decay(last_used, 14)
+        if age_days > 30:
+            score *= 0.15
         if score > best_score:
             best_phrase, best_score = phrase, score
-    if best_phrase:
+    # A very recent deliberate query is a useful seed, but old searches must not
+    # dominate the home feed for months.
+    if best_phrase and best_score >= 0.7:
         return best_phrase[:100]
-    terms = profile["positive"].most_common(3)
-    return " ".join(word for word, weight in terms if weight > 0.7)[:100]
+    terms = [word for word, weight in profile["positive"].most_common(6) if weight >= 0.25]
+    return " ".join(terms[:4])[:100]
 
 
 def _candidate_score(item: dict[str, Any], profile: dict[str, Any], seen_ids: set[str], base_index: int) -> float:
@@ -220,7 +242,7 @@ def _candidate_score(item: dict[str, Any], profile: dict[str, Any], seen_ids: se
 
     channel_id = str(item.get("channelId") or "")
     if channel_id and channel_id in profile["subscribedChannels"]:
-        score += 8.0
+        score += 3.0
     elif channel_id and channel_id in profile["likedChannels"]:
         score += min(5.0, profile["likedChannels"][channel_id])
     if channel_id and channel_id in profile["dislikedChannels"]:
@@ -244,7 +266,10 @@ def _candidate_score(item: dict[str, Any], profile: dict[str, Any], seen_ids: se
         try:
             stamp = datetime.fromisoformat(str(published).replace("Z", "+00:00")).timestamp()
             age_days = max(0.0, (time.time() - stamp) / 86400.0)
-            score += 3.0 * math.exp(-age_days / 35.0)
+            # Favor current uploads without excluding evergreen videos outright.
+            score += 4.2 * math.exp(-age_days / 24.0)
+            if age_days > 365:
+                score -= min(2.5, 0.5 + (age_days - 365) / 730.0)
         except (ValueError, TypeError, OverflowError):
             pass
 
@@ -252,9 +277,9 @@ def _candidate_score(item: dict[str, Any], profile: dict[str, Any], seen_ids: se
     likes = item.get("likeCount")
     try:
         view_count = max(0, int(views or 0))
-        score += min(3.0, math.log10(view_count + 1) * 0.32)
+        score += min(1.6, math.log10(view_count + 1) * 0.18)
         if likes is not None and view_count > 0:
-            score += min(1.8, (int(likes) / view_count) * 18.0)
+            score += min(2.2, (int(likes) / view_count) * 22.0)
     except (ValueError, TypeError, OverflowError):
         pass
 
@@ -269,14 +294,17 @@ def rank_candidates(
     seen_ids: set[str] | None = None,
     limit: int = 24,
     seed: str | None = None,
+    exclude_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Score, de-duplicate, and re-rank candidates with channel/topic diversity."""
     profile = build_profile(signals)
     seen_ids = seen_ids or set()
+    exclude_ids = exclude_ids or set()
     unique: dict[str, tuple[int, dict[str, Any]]] = {}
     for index, item in enumerate(candidates):
         video_id = str(item.get("videoId") or "")
-        if not video_id:
+        channel_id = str(item.get("channelId") or "")
+        if not video_id or video_id in exclude_ids or channel_id in profile["ignoredChannels"]:
             continue
         current = unique.get(video_id)
         if current is None or (not current[1].get("viewCount") and item.get("viewCount")):

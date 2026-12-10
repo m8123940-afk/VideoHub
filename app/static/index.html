@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="preconnect" href="https://i.ytimg.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/static/styles.css?v=5">
+  <link rel="stylesheet" href="/static/styles.css?v=7">
   <script>
     (function () {
       try {
@@ -26,6 +26,7 @@
   <script src="https://telegram.org/js/telegram-web-app.js?65"></script>
 </head>
 <body>
+  <div class="intro" id="intro" aria-hidden="true"><div class="intro-mark"><img src="/static/logo-mark.png" alt="" width="64" height="42"><span class="intro-word">Video<b>Hub</b></span></div></div>
   <!-- Icon sprite -->
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
     <defs>
@@ -168,6 +169,7 @@
           </div>
         </div>
         <div class="feed-note hidden" id="homeNote"></div>
+        <div class="shorts-shelf hidden" id="homeShorts"></div>
         <div class="grid" id="homeGrid"></div>
         <div class="load-sentinel" id="homeSentinel"></div>
       </section>
@@ -178,6 +180,12 @@
           <h1 class="page-title" id="resultsTitle">Результаты</h1>
           <span class="muted" id="resultCount"></span>
         </div>
+        <div class="filter-bar" id="resultFilters" role="group" aria-label="Фильтры поиска">
+          <label>Сортировка <select data-filter="order"><option value="relevance">Релевантность</option><option value="date">Дата загрузки</option><option value="viewCount">Просмотры</option><option value="rating">Оценка</option></select></label>
+          <label>Дата <select data-filter="published"><option value="any">Любая</option><option value="hour">За час</option><option value="today">За сутки</option><option value="week">За неделю</option><option value="month">За месяц</option><option value="year">За год</option></select></label>
+          <label>Тип <select data-filter="live"><option value="any">Все видео</option><option value="live">В эфире</option></select></label>
+          <label>Длительность <select data-filter="duration"><option value="any">Любая</option><option value="short">До 4 мин</option><option value="medium">4–20 мин</option><option value="long">Более 20 мин</option></select></label>
+        </div>
         <div class="list" id="resultsList"></div>
         <div class="load-sentinel" id="resultsSentinel"></div>
       </section>
@@ -187,6 +195,10 @@
         <div class="watch">
           <div class="watch-primary">
             <div class="player-box"><div class="player-ratio"><div id="ytPlayer"></div></div></div>
+            <div class="live-chat-box hidden" id="liveChatBox">
+              <div class="live-chat-head"><span class="live-dot" aria-hidden="true"></span>Живой чат YouTube</div>
+              <iframe id="liveChatFrame" title="Живой чат трансляции" allow="clipboard-write" loading="lazy"></iframe>
+            </div>
             <h1 class="watch-title" id="watchTitle"></h1>
             <div class="watch-bar">
               <div class="owner">
@@ -196,9 +208,10 @@
               </div>
               <div class="actions" id="watchActions">
                 <div class="seg">
-                  <button class="btn btn-tonal seg-l" id="likeBtn" type="button" title="Поставить лайк на своём аккаунте YouTube" aria-pressed="false"><svg class="ic"><use href="#i-like"/></svg><span id="likeCount">—</span></button>
-                  <button class="btn btn-tonal seg-r" id="dislikeBtn" type="button" title="Поставить отметку «Не нравится» на YouTube" aria-label="Не нравится" aria-pressed="false"><svg class="ic"><use href="#i-dislike"/></svg></button>
+                  <button class="btn btn-tonal seg-l" id="likeBtn" type="button" title="Оценка VideoHub; синхронизация с YouTube при разрешении" aria-pressed="false"><svg class="ic"><use href="#i-like"/></svg><span id="likeCount">Нравится</span></button>
+                  <button class="btn btn-tonal seg-r" id="dislikeBtn" type="button" title="Отметка «Не нравится» в VideoHub и YouTube" aria-label="Не нравится" aria-pressed="false"><svg class="ic"><use href="#i-dislike"/></svg><span id="dislikeCount"></span></button>
                 </div>
+                <small class="reaction-caption" id="reactionCaption">реакции VideoHub</small>
                 <button class="btn btn-tonal" id="shareBtn"><svg class="ic"><use href="#i-share"/></svg><span>Поделиться</span></button>
                 <button class="btn btn-tonal" id="saveBtn"><svg class="ic"><use href="#i-star"/></svg><span id="saveLabel">В избранное</span></button>
                 <button class="btn btn-tonal" id="laterBtn"><svg class="ic"><use href="#i-clock"/></svg><span id="laterLabel">Смотреть позже</span></button>
@@ -249,6 +262,10 @@
         <div class="page-head">
           <h1 class="page-title" id="feedTitle"></h1>
           <p class="muted" id="feedSubtitle"></p>
+          <form class="channel-search hidden" id="channelSearchForm" role="search">
+            <input id="channelSearchInput" type="search" placeholder="Поиск в этом канале" maxlength="100" autocomplete="off" aria-label="Поиск в этом канале">
+            <button class="btn btn-tonal" type="submit">Найти</button>
+          </form>
         </div>
         <div class="chips hidden" id="feedChips"></div>
         <div id="feedBody"></div>
@@ -351,6 +368,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=8"></script>
 </body>
 </html>

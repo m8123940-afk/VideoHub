@@ -24,7 +24,7 @@ class Settings:
     initdata_max_age: int = max(300, int(os.getenv("TELEGRAM_INITDATA_MAX_AGE", "86400")))
     database_path: str = os.getenv("DATABASE_PATH", "data/videohub.sqlite3")
     session_cookie: str = os.getenv("SESSION_COOKIE", "videohub_session")
-    session_days: int = max(1, int(os.getenv("SESSION_DAYS", "30")))
+    session_days: int = max(1, int(os.getenv("SESSION_DAYS", "90")))
     google_client_id: str = os.getenv("GOOGLE_CLIENT_ID", "").strip()
     google_client_secret: str = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
     google_redirect_uri: str = os.getenv("GOOGLE_REDIRECT_URI", "").strip()
