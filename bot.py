@@ -1,5 +1,5 @@
 from aiogram import Bot, Dispatcher
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -31,6 +31,24 @@ async def start_handler(message: Message) -> None:
         "а также сохранять понравившееся в избранное.",
         reply_markup=keyboard,
     )
+
+
+@dp.message(Command("quota"))
+async def quota_handler(message: Message) -> None:
+    import os
+    if str(message.from_user.id) != os.getenv("ADMIN_CHAT_ID", "").strip():
+        return
+    from app.db import get_youtube_quota_status
+    q = get_youtube_quota_status("admin")
+    await message.answer(
+        f"Квота YouTube на сегодня\nПоиск: осталось {q['remainingProjectSearches']} (использовано {q['usedProjectSearches']})\n"
+        f"Единицы: осталось {q['remainingProjectSharedUnits']} (использовано {q['usedProjectSharedUnits']})"
+    )
+
+
+@dp.message(Command("myid"))
+async def myid_handler(message: Message) -> None:
+    await message.answer(f"Твой Telegram ID: {message.from_user.id}\nВставь его в ADMIN_CHAT_ID на Render, чтобы получать оповещения об ошибках.")
 
 
 @dp.message()

@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -9,10 +10,25 @@ from zoneinfo import ZoneInfo
 from .config import settings
 
 
-def connect() -> sqlite3.Connection:
+@contextmanager
+def connect():
+    """Open a connection, commit on success, and always close it.
+
+    The old version relied on ``with sqlite3.connect()`` which only commits and
+    leaves the file handle open, slowly leaking connections on a long-running
+    server (and causing "database is locked" under load on Render).
+    """
     conn = sqlite3.connect(settings.database_path, timeout=15)
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        conn.execute("PRAGMA busy_timeout=15000")
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -368,7 +384,7 @@ def save_recommendation_event(
     watch_seconds: float = 0,
     duration_seconds: float = 0,
 ) -> None:
-    allowed = {"impression", "open", "watch_progress", "completed", "skipped", "liked", "disliked", "rating_removed", "not_interested", "channel_not_interested"}
+    allowed = {"impression", "open", "watch_progress", "completed", "loop", "skipped", "liked", "disliked", "rating_removed", "not_interested", "channel_not_interested"}
     if event_type not in allowed or not item.get("videoId"):
         return
     now = time.time()
@@ -408,7 +424,12 @@ def get_recommendation_signals(user_id: str) -> dict[str, Any]:
             "SELECT channel_id,title,thumbnail,subscription_id FROM youtube_subscriptions WHERE user_id=?",
             (user_id,),
         ).fetchall()
+        reactions = conn.execute(
+            "SELECT video_id,rating,item_json,created_at FROM video_reactions WHERE user_id=? ORDER BY created_at DESC LIMIT 400",
+            (user_id,),
+        ).fetchall()
     return {
+        "reactions": [dict(row) for row in reactions],
         "searches": [dict(row) for row in searches],
         "events": [dict(row) for row in events],
         "history": [dict(row) for row in recent_history],
@@ -861,3 +882,195 @@ def take_handoff(state: str, source_user_id: str) -> tuple[bool, str | None]:
             conn.execute("DELETE FROM oauth_handoff WHERE state=?", (state,))
             return True, str(row["account_id"])
         return True, None
+
+
+# ---- Session backup: survives a wiped database (free Render has no persistent disk) ----
+
+def _items(conn: sqlite3.Connection, sql: str, args: tuple, limit_fields=("videoId", "title", "channelId",
+           "channelTitle", "categoryId", "duration", "thumbnail", "publishedAt")) -> list[dict[str, Any]]:
+    result = []
+    for row in conn.execute(sql, args).fetchall():
+        try:
+            item = json.loads(row["item_json"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(item, dict) and item.get("videoId"):
+            compact = {k: item.get(k) for k in limit_fields if item.get(k)}
+            if "title" in compact:
+                compact["title"] = str(compact["title"])[:90]
+            extra = {k: row[k] for k in row.keys() if k not in ("item_json",)}
+            result.append({**compact, **{"_" + k: v for k, v in extra.items()}})
+    return result
+
+
+def export_account_backup(account_id: str) -> dict[str, Any] | None:
+    """Compact snapshot of the account, its Google link and its strongest signals."""
+    with connect() as conn:
+        account = conn.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+        oauth = [dict(r) for r in conn.execute(
+            "SELECT provider,subject,email,display_name,refresh_token_enc,scopes FROM oauth_accounts WHERE account_id=?",
+            (account_id,)).fetchall()]
+        searches = [dict(r) for r in conn.execute(
+            "SELECT query,MAX(created_at) AS t,COUNT(*) AS n FROM user_interest_log WHERE user_id=? "
+            "GROUP BY lower(query) ORDER BY t DESC LIMIT 25", (account_id,)).fetchall()]
+        likes = _items(conn, "SELECT item_json,rating,created_at FROM video_reactions WHERE user_id=? "
+                             "ORDER BY created_at DESC LIMIT 40", (account_id,))
+        favorites = _items(conn, "SELECT item_json,created_at FROM favorites WHERE user_id=? ORDER BY created_at DESC LIMIT 30", (account_id,))
+        later = _items(conn, "SELECT item_json,created_at FROM watch_later WHERE user_id=? ORDER BY created_at DESC LIMIT 30", (account_id,))
+        history = _items(conn, "SELECT item_json,watched_at FROM history WHERE user_id=? ORDER BY watched_at DESC LIMIT 40", (account_id,))
+        subs = [dict(r) for r in conn.execute(
+            "SELECT channel_id,title FROM youtube_subscriptions WHERE user_id=? LIMIT 80", (account_id,)).fetchall()]
+    acc = dict(account) if account else None
+    return {
+        "v": 1,
+        "user": account_id,
+        "account": {k: acc.get(k) for k in ("id", "username", "username_norm", "password_hash", "email",
+                                             "display_name", "avatar_url", "created_at")} if acc else None,
+        "oauth": oauth, "searches": searches, "likes": likes, "favorites": favorites,
+        "later": later, "history": history, "subs": subs,
+    }
+
+
+def import_account_backup(data: dict[str, Any]) -> str | None:
+    """Recreate a wiped account (or Telegram-only user data) from a snapshot.
+
+    Existing rows are never overwritten, so restoring on a healthy database is harmless.
+    """
+    acc = data.get("account") or {}
+    account_id = str(acc.get("id") or data.get("user") or "")
+    if not account_id or len(account_id) > 80:
+        return None
+    now = time.time()
+    with connect() as conn:
+        exists = conn.execute("SELECT 1 FROM accounts WHERE id=?", (account_id,)).fetchone()
+        if acc and account_id.startswith("acct_") and not exists:
+            username = str(acc.get("username") or account_id[-10:])
+            norm = str(acc.get("username_norm") or username.casefold())
+            if conn.execute("SELECT 1 FROM accounts WHERE username_norm=?", (norm,)).fetchone():
+                norm = f"{norm}_{account_id[-4:]}"
+                username = f"{username}_{account_id[-4:]}"
+            conn.execute(
+                "INSERT INTO accounts(id,username,username_norm,password_hash,email,display_name,avatar_url,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (account_id, username, norm, acc.get("password_hash"), acc.get("email"), acc.get("display_name"),
+                 acc.get("avatar_url"), float(acc.get("created_at") or now)))
+        for row in (data.get("oauth") or []) if acc else []:
+            if not row.get("provider") or not row.get("subject"):
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO oauth_accounts(provider,subject,account_id,email,display_name,access_token_enc,"
+                "refresh_token_enc,token_expires_at,scopes,updated_at) VALUES(?,?,?,?,?,NULL,?,0,?,?)",
+                (row["provider"], row["subject"], account_id, row.get("email"), row.get("display_name"),
+                 row.get("refresh_token_enc"), row.get("scopes") or "", now))
+        has_signals = conn.execute("SELECT 1 FROM user_interest_log WHERE user_id=? LIMIT 1", (account_id,)).fetchone()
+        if not has_signals:
+            for row in data.get("searches") or []:
+                for _ in range(max(1, min(int(row.get("n") or 1), 5))):
+                    conn.execute("INSERT INTO user_interest_log(user_id,query,created_at) VALUES(?,?,?)",
+                                 (account_id, str(row.get("query") or "")[:100], float(row.get("t") or now)))
+
+        def _restore(table: str, items: list, time_col: str, extra: str = "", extra_key: str = "") -> None:
+            for item in items or []:
+                video_id = str(item.get("videoId") or "")
+                if len(video_id) != 11:
+                    continue
+                stamp = float(item.get("_" + time_col) or now)
+                clean = {k: v for k, v in item.items() if not k.startswith("_")}
+                if extra:
+                    rating = item.get("_" + extra_key)
+                    if rating not in ("like", "dislike"):
+                        continue
+                    conn.execute(f"INSERT OR IGNORE INTO {table}(user_id,video_id,{extra},item_json,{time_col}) VALUES(?,?,?,?,?)",
+                                 (account_id, video_id, rating, json.dumps(clean, ensure_ascii=False), stamp))
+                else:
+                    conn.execute(f"INSERT OR IGNORE INTO {table}(user_id,video_id,item_json,{time_col}) VALUES(?,?,?,?)",
+                                 (account_id, video_id, json.dumps(clean, ensure_ascii=False), stamp))
+
+        _restore("video_reactions", data.get("likes"), "created_at", "rating", "rating")
+        _restore("favorites", data.get("favorites"), "created_at")
+        _restore("watch_later", data.get("later"), "created_at")
+        _restore("history", data.get("history"), "watched_at")
+        for row in data.get("subs") or []:
+            if row.get("channel_id"):
+                conn.execute("INSERT OR IGNORE INTO youtube_subscriptions(user_id,channel_id,subscription_id,title,thumbnail,updated_at) "
+                             "VALUES(?,?,NULL,?,'',?)", (account_id, row["channel_id"], row.get("title") or "", now))
+    return account_id
+
+
+def clear_history(user_id: str, video_id: str | None = None) -> None:
+    with connect() as conn:
+        if video_id:
+            conn.execute("DELETE FROM history WHERE user_id=? AND video_id=?", (user_id, video_id))
+        else:
+            conn.execute("DELETE FROM history WHERE user_id=?", (user_id,))
+
+
+def search_cached_videos(query: str, limit: int = 24) -> list[dict[str, Any]]:
+    """Offline fallback: match words against cached video metadata."""
+    words = [w for w in query.casefold().split() if len(w) >= 2][:5]
+    if not words:
+        return []
+    with connect() as conn:
+        rows = conn.execute("SELECT payload FROM video_cache WHERE cache_key LIKE 'vmeta::%' AND expires_at>? LIMIT 5000",
+                            (time.time() - 7 * 86400,)).fetchall()
+    scored = []
+    for row in rows:
+        try:
+            item = json.loads(row["payload"])
+        except (TypeError, json.JSONDecodeError):
+            continue
+        text = f"{item.get('title', '')} {item.get('channelTitle', '')} {' '.join(item.get('tags') or [])}".casefold()
+        hits = sum(1 for w in words if w in text)
+        if hits:
+            scored.append((hits, int(item.get("viewCount") or 0), item))
+    scored.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    return [r[2] for r in scored[:limit]]
+
+
+def watch_stats(user_id: str) -> dict[str, Any]:
+    """Watch time today / 7 days / 30 days, by day, and top channels."""
+    now = time.time()
+    since = now - 30 * 86400
+    with connect() as conn:
+        rows = conn.execute("SELECT video_id,event_type,item_json,watch_seconds,created_at FROM recommendation_events "
+                            "WHERE user_id=? AND created_at>? AND event_type IN ('watch_progress','completed','liked','open')",
+                            (user_id, since)).fetchall()
+        searches = conn.execute("SELECT COUNT(*) FROM user_interest_log WHERE user_id=? AND created_at>?", (user_id, since)).fetchone()[0]
+    tz = ZoneInfo("Asia/Tashkent")
+    today = datetime.fromtimestamp(now, tz).date()
+    by_day: dict[str, float] = {}
+    channels: dict[str, dict[str, Any]] = {}
+    totals = {"today": 0.0, "week": 0.0, "month": 0.0}
+    videos, completed, liked = set(), 0, 0
+    for r in rows:
+        t = float(r["created_at"]); d = datetime.fromtimestamp(t, tz).date()
+        if r["event_type"] == "open":
+            videos.add(r["video_id"])
+        elif r["event_type"] == "completed":
+            completed += 1
+        elif r["event_type"] == "liked":
+            liked += 1
+        if r["event_type"] != "watch_progress":
+            continue
+        sec = float(r["watch_seconds"] or 0)
+        totals["month"] += sec
+        if (today - d).days < 7:
+            totals["week"] += sec
+            by_day[d.isoformat()] = by_day.get(d.isoformat(), 0) + sec
+        if d == today:
+            totals["today"] += sec
+        try:
+            item = json.loads(r["item_json"])
+        except (TypeError, json.JSONDecodeError):
+            item = {}
+        cid = item.get("channelId") or ""
+        if cid:
+            c = channels.setdefault(cid, {"channelId": cid, "title": item.get("channelTitle") or "", "seconds": 0})
+            c["seconds"] += sec
+    days = []
+    for i in range(6, -1, -1):
+        d = datetime.fromtimestamp(now - i * 86400, tz).date()
+        days.append({"date": d.isoformat(), "seconds": round(by_day.get(d.isoformat(), 0))})
+    top = sorted(channels.values(), key=lambda c: c["seconds"], reverse=True)[:5]
+    return {"totals": {k: round(v) for k, v in totals.items()}, "days": days, "topChannels": top,
+            "videosOpened": len(videos), "completed": completed, "liked": liked, "searches": searches}

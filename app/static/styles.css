@@ -450,15 +450,14 @@ body.route-watch .main { padding-left: 24px; }
 .short-stage img.short-poster { width: 100%; height: 100%; object-fit: cover; filter: brightness(.9); }
 .short-stage iframe, .short-stage .short-player { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
 .short-info {
-  position: absolute; left: 0; right: 0; bottom: 0; padding: 48px 16px 16px; color: #fff; pointer-events: none;
+  z-index: 3; position: absolute; left: 0; right: 0; bottom: 0; padding: 48px 16px 16px; color: #fff; pointer-events: none;
   background: linear-gradient(transparent, rgba(0,0,0,.72));
 }
-.short-stage.playing .short-info { opacity: 0; transition: opacity .4s .6s; }
-.short-stage.playing .short-play { display: none; }
 .short-info .short-channel { display: flex; align-items: center; gap: 8px; font-weight: 600; margin-bottom: 8px; }
 .short-info .avatar { width: 28px; height: 28px; }
 .short-info p { margin: 0; font-size: 14px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
-.short-play { position: absolute; inset: 0; display: grid; place-items: center; }
+.short-play { position: absolute; inset: 0; display: none; place-items: center; z-index: 4; }
+.short-stage.blocked .short-play, .short-stage.paused .short-play { display: grid; }
 .short-play span { width: 64px; height: 64px; border-radius: 50%; background: rgba(0,0,0,.5); display: grid; place-items: center; color: #fff; }
 .short-play svg { width: 28px; height: 28px; fill: #fff; }
 .short-rail { display: flex; flex-direction: column; gap: 16px; align-self: flex-end; padding-bottom: 8px; }
@@ -741,17 +740,18 @@ html[data-theme="light"] .logo-img { filter: invert(1) hue-rotate(180deg) satura
 .policy-card { margin: auto 0; }
 .card-menu { max-width: calc(100vw - 16px); }
 
-/* ---------- Shorts on phones / narrow windows ----------
-   The action rail sits beside the video so it never covers YouTube's own controls. */
+/* ---------- Shorts on phones: full-bleed like YouTube ----------
+   VideoHub draws its own controls (tap = pause, double tap = like, progress bar, sound),
+   so the rail can float over the video exactly like the YouTube app. */
 @media (max-width: 791px) {
-  .short { padding: 6px 4px 6px 8px; gap: 6px; justify-content: center; background: #0f0f11; }
-  .short-stage { height: 100%; width: auto; aspect-ratio: 9 / 16; max-width: calc(100% - 62px); border-radius: var(--radius); }
-  .short-rail { position: static; align-self: flex-end; padding: 0 4px 8px 0; gap: 10px; width: 56px; }
-  .rail-btn { color: #fff; text-shadow: none; font-size: 10.5px; text-align: center; line-height: 1.15; }
-  .rail-btn > span:first-child { width: 44px; height: 44px; background: #26262b; backdrop-filter: none; }
-  .rail-btn.on > span:first-child { background: var(--accent); color: #fff; }
-  .rail-btn .ic { width: 22px; height: 22px; }
-  .short-info { padding-right: 16px; }
+  .short { padding: 0; gap: 0; background: #000; position: relative; }
+  .short-stage { height: 100%; width: 100%; max-width: none; aspect-ratio: auto; border-radius: 0; }
+  .short-rail { position: absolute; right: 6px; bottom: 22px; z-index: 6; gap: 12px; width: 60px; padding: 0; }
+  .rail-btn { color: #fff; text-shadow: 0 1px 3px rgba(0,0,0,.7); font-size: 11px; text-align: center; line-height: 1.15; }
+  .rail-btn > span:first-child { width: 46px; height: 46px; background: rgba(0,0,0,.32); backdrop-filter: blur(6px); }
+  .rail-btn.on > span:first-child { background: #fff; color: #0f0f11; }
+  .rail-btn .ic { width: 24px; height: 24px; }
+  .short-info { padding: 64px 76px 22px 14px; }
 }
 /* Shorts route keeps the dark chrome in both themes on phones */
 @media (max-width: 791px) {
@@ -856,3 +856,63 @@ html[data-theme="light"] .logo-img { filter: invert(1) hue-rotate(180deg) satura
 @keyframes wordUp { to { transform: translateY(0); } }
 @keyframes sweep { 0% { opacity: 1; left: -40%; } 100% { opacity: 0; left: 120%; } }
 @media (prefers-reduced-motion: reduce) { .intro.play, .intro.play * { animation-duration: .01s !important; animation-delay: 0s !important; } }
+
+
+/* ---------- Shorts player v8 ---------- */
+.shorts-feed { position: relative; }
+.shorts-player-host { position: absolute; z-index: 1; overflow: hidden; background: #000; opacity: 0; pointer-events: none; transition: opacity .2s ease; }
+.shorts-player-host.visible { opacity: 1; }
+.shorts-player-host > div, .shorts-player-host iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; pointer-events: none; }
+.short-tap { position: absolute; inset: 0; z-index: 2; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.short-info a { pointer-events: auto; }
+.short-info .short-views { display: block; margin-top: 4px; font-size: 12px; opacity: .8; }
+.short-mute { position: absolute; top: 12px; right: 12px; z-index: 5; display: flex; align-items: center; gap: 6px; height: 38px; min-width: 38px; padding: 0 9px; border-radius: 19px; background: rgba(0,0,0,.45); color: #fff; backdrop-filter: blur(6px); }
+.short-mute svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.short-mute svg path:first-child { fill: currentColor; }
+.short-mute-hint { display: none; font-size: 13px; font-weight: 600; white-space: nowrap; }
+.short-stage.playing .short-mute.muted .short-mute-hint { display: inline; animation: vhHint 4s forwards; }
+@keyframes vhHint { 0%, 80% { opacity: 1; max-width: 200px; } 100% { opacity: 0; max-width: 0; } }
+.short-progress { position: absolute; left: 0; right: 0; bottom: 0; height: 16px; z-index: 5; cursor: pointer; }
+.short-progress::before { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 3px; background: rgba(255,255,255,.28); }
+.short-progress i { position: absolute; left: 0; bottom: 0; height: 3px; width: 0; background: #ff2d2d; transition: width .25s linear; }
+.short-stage:not(.playing) .short-progress { display: none; }
+.short-heart { position: absolute; left: 50%; top: 50%; width: 110px; height: 110px; margin: -55px 0 0 -55px; z-index: 5; opacity: 0; pointer-events: none; }
+.short-heart svg { width: 100%; height: 100%; fill: #ff2d55; filter: drop-shadow(0 4px 14px rgba(0,0,0,.4)); }
+.short-heart.pop { animation: vhHeart .75s ease-out; }
+@keyframes vhHeart { 0% { opacity: 0; transform: scale(.4); } 25% { opacity: 1; transform: scale(1.15); } 60% { opacity: 1; transform: scale(1); } 100% { opacity: 0; transform: scale(1.3) translateY(-20px); } }
+.short-stage.loading::after { content: ""; position: absolute; left: 50%; top: 50%; width: 36px; height: 36px; margin: -18px; border-radius: 50%; border: 3px solid rgba(255,255,255,.25); border-top-color: #fff; animation: spin .8s linear infinite; z-index: 3; }
+@media (prefers-reduced-motion: reduce) { .short-heart.pop, .short-stage.loading::after { animation: none; } }
+
+/* Continue watching: red progress under thumbnails of partly watched videos */
+.thumb { position: relative; }
+.resume-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgba(255,255,255,.35); z-index: 2; }
+.resume-bar i { display: block; height: 100%; background: #ff2d2d; }
+
+/* Search history suggestions */
+.search { position: relative; }
+.search-suggest { position: absolute; left: 0; right: 0; top: calc(100% + 6px); z-index: 60; background: var(--surface, #1b1b1f); border-radius: 14px; box-shadow: 0 12px 32px rgba(0,0,0,.35); padding: 6px 0; max-height: 60vh; overflow-y: auto; }
+.search-suggest.hidden { display: none; }
+.search-suggest button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 10px 16px; text-align: left; color: var(--text); font-size: 15px; }
+.search-suggest button:hover, .search-suggest button.sel { background: var(--surface-2, rgba(255,255,255,.06)); }
+.search-suggest .ic { width: 18px; height: 18px; opacity: .7; flex: none; }
+.search-suggest .del { margin-left: auto; opacity: .5; font-size: 18px; padding: 0 4px; }
+
+.autoplay-switch { display: flex; align-items: center; justify-content: flex-end; gap: 10px; font-size: 13px; color: var(--text-2, #aaa); margin: 0 0 10px; cursor: pointer; user-select: none; }
+.autoplay-switch input { position: absolute; opacity: 0; pointer-events: none; }
+.autoplay-switch i { width: 36px; height: 20px; border-radius: 10px; background: rgba(127,127,127,.45); position: relative; transition: background .2s; }
+.autoplay-switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform .2s; }
+.autoplay-switch input:checked + i { background: var(--accent, #3d8bff); }
+.autoplay-switch input:checked + i::after { transform: translateX(16px); }
+.shorts-list { display: contents; }
+@media (max-width: 791px) {
+  .short-rail { gap: 8px; bottom: 18px; }
+  .rail-btn > span:first-child { width: 42px; height: 42px; }
+  .rail-btn .ic { width: 22px; height: 22px; }
+}
+@media (max-height: 640px) and (max-width: 791px) { .short-rail [data-rail="auto"], .short-rail [data-rail="share"] { display: none; } }
+
+/* Shorts page must not scroll as a whole — only the feed scrolls. */
+body.route-shorts { overflow: hidden; overscroll-behavior: none; }
+body.route-shorts .main { padding-bottom: 0; min-height: 0; }
+.short-play { pointer-events: none; }
+.short-play span { pointer-events: auto; cursor: pointer; }

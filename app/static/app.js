@@ -149,7 +149,11 @@
     return h ? `${h}:${pad(mi)}:${pad(se)}` : `${mi}:${pad(se)}`;
   }
   function linkify(text) {
-    return esc(text).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+    return esc(text).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>')
+      .replace(/(^|[\s(\[])((?:\d{1,2}:)?\d{1,2}:\d{2})(?=$|[\s)\].,])/gm, (m, pre, ts) => {
+        const sec = ts.split(':').reduce((a, x) => a * 60 + Number(x), 0);
+        return `${pre}<a href="#" class="ts" data-seek="${sec}">${ts}</a>`;
+      });
   }
   const ytWatchUrl = (id) => `https://www.youtube.com/watch?v=${encodeURIComponent(id)}`;
   const ytChannelUrl = (id) => id ? `https://www.youtube.com/channel/${encodeURIComponent(id)}` : 'https://www.youtube.com';
@@ -158,9 +162,9 @@
   const thumbFor = (v) => v.thumbnail || `https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hqdefault.jpg`;
   // ISO 8601 duration (PT#H#M#S) -> seconds
   function durationSec(iso) {
-    const m = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso || '');
+    const m = /^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/.exec(iso || '');
     if (!m) return 0;
-    return (+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0);
+    return (+m[1] || 0) * 86400 + (+m[2] || 0) * 3600 + (+m[3] || 0) * 60 + (+m[4] || 0);
   }
   // Shorts are vertical clips up to 3 minutes; keep them out of the long-form grid.
   const isShortVideo = (v) => { const s = durationSec(v.duration); return s > 0 && s <= 180; };
@@ -177,6 +181,7 @@
       publishedAt: (v.publishedAt || '').slice(0, 40),
       thumbnail: (v.thumbnail || '').slice(0, 1000),
       kind: kind || (v.kind === 'shorts' ? 'shorts' : 'videos'),
+      duration: String(v.duration || '').slice(0, 20),
     };
   }
 
@@ -226,6 +231,22 @@
   }
 
   // ---------------------------------------------------------------- Renderers
+  // ---- Continue watching (like YouTube): remember the position of long videos
+  const RESUME_KEY = 'vh-resume';
+  let resumeMap = {};
+  try { resumeMap = JSON.parse(localStorage.getItem(RESUME_KEY) || '{}') || {}; } catch (_) { resumeMap = {}; }
+  function saveResume(videoId, t, d) {
+    if (!videoId || !d || d < 120) return;
+    if (t < 15 || t > d - 20) delete resumeMap[videoId];
+    else resumeMap[videoId] = { t: Math.round(t), d: Math.round(d), at: Date.now() };
+    const keys = Object.keys(resumeMap);
+    if (keys.length > 300) keys.sort((a, b) => resumeMap[a].at - resumeMap[b].at).slice(0, keys.length - 300).forEach((k) => delete resumeMap[k]);
+    try { localStorage.setItem(RESUME_KEY, JSON.stringify(resumeMap)); } catch (_) {}
+  }
+  function resumeBar(v) {
+    const r = resumeMap[v.videoId];
+    return r && r.d ? `<span class="resume-bar"><i style="width:${Math.min(100, Math.max(3, (r.t / r.d) * 100)).toFixed(1)}%"></i></span>` : '';
+  }
   function durationBadge(v) {
     if (v.liveBroadcastContent === 'live') return '<span class="duration live">В ЭФИРЕ</span>';
     const d = isoDuration(v.duration);
@@ -237,7 +258,7 @@
   }
   function cardHtml(v) {
     return `<article class="card" data-vid="${esc(v.videoId)}" tabindex="0">
-      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}</div>
+      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}${resumeBar(v)}</div>
       <div class="card-body">
         <a class="channel-avatar-link" href="${appChannelUrl(v.channelId)}" aria-label="Открыть канал ${esc(decodeEntities(v.channelTitle || ''))}">${avatarHtml(v.channelId, v.channelTitle)}</a>
         <div class="card-copy"><h3 class="card-title" title="${esc(decodeEntities(v.title))}">${esc(decodeEntities(v.title))}</h3><div class="card-meta">${metaLines(v)}</div></div>
@@ -246,7 +267,7 @@
   }
   function rowHtml(v) {
     return `<article class="row" data-vid="${esc(v.videoId)}" tabindex="0">
-      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}</div>
+      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}${resumeBar(v)}</div>
       <div class="card-copy">
         <h3 class="card-title">${esc(decodeEntities(v.title))}</h3>
         <div class="card-meta">${[viewsText(v.viewCount), timeAgo(v.publishedAt)].filter(Boolean).join(' · ')}</div>
@@ -258,7 +279,7 @@
   }
   function recoHtml(v) {
     return `<article class="reco-item" data-vid="${esc(v.videoId)}" tabindex="0">
-      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}</div>
+      <div class="thumb"><img src="${esc(thumbFor(v))}" alt="" loading="lazy">${durationBadge(v)}${resumeBar(v)}</div>
       <div class="card-copy" style="padding-right:28px"><h3 class="card-title">${esc(decodeEntities(v.title))}</h3><div class="card-meta">${metaLines(v)}</div></div>
       <button class="icon-btn card-menu-btn" data-menu="${esc(v.videoId)}" aria-label="Действия">${icon('more')}</button>
     </article>`;
@@ -298,6 +319,7 @@
       ['later', 'clock', later ? 'Убрать из «Смотреть позже»' : 'Смотреть позже'],
       ['fav', 'star', fav ? 'Убрать из избранного' : 'Добавить в избранное'],
       ['share', 'share', 'Поделиться'],
+      ['queue', 'playlist', 'Воспроизвести следующим'],
       ['not-interested', 'close', 'Не интересно'],
       ...(v.channelId ? [['channel-not-interested', 'close', 'Не рекомендовать канал']] : []),
       ['yt', 'external', 'Открыть на YouTube'],
@@ -311,6 +333,7 @@
       closeCardMenu(); closeSheet();
       if (act === 'later') await toggleLater(v);
       if (act === 'fav') await toggleFavorite(v);
+      if (act === 'queue') window.VH?.queueAdd?.(v);
       if (act === 'share') shareVideo(v);
       if (act === 'not-interested') {
         try {
@@ -326,7 +349,8 @@
           toast('Этот канал больше не будет попадать в рекомендации.');
         } catch (err) { toast(err.message); }
       }
-      if (act === 'yt') window.open(ytWatchUrl(v.videoId), '_blank', 'noopener');
+      if (act === 'yt') window.open(v.kind === 'shorts' ? `https://www.youtube.com/shorts/${encodeURIComponent(v.videoId)}` : ytWatchUrl(v.videoId), '_blank', 'noopener');
+      if ((act === 'not-interested' || act === 'channel-not-interested') && state.route?.name === 'shorts') scrollToShort(state.shorts.active + 1);
     };
     if (mqMobile.matches) {
       openSheet(decodeEntities(v.title), html);
@@ -470,10 +494,70 @@
   const searchInput = $('searchInput');
   searchInput.addEventListener('input', () => $('searchClear').classList.toggle('hidden', !searchInput.value));
   $('searchClear').addEventListener('click', () => { searchInput.value = ''; $('searchClear').classList.add('hidden'); searchInput.focus(); });
+  // A pasted YouTube link opens the video / Short / channel / playlist directly.
+  function parseYouTubeLink(text) {
+    let u; try { u = new URL(text.trim()); } catch (_) { return null; }
+    if (!/(^|\.)(youtube\.com|youtu\.be)$/.test(u.hostname)) return null;
+    const id = (x) => (/^[A-Za-z0-9_-]{11}$/.test(x || '') ? x : null);
+    if (u.hostname.endsWith('youtu.be')) { const v = id(u.pathname.slice(1)); return v ? `#/watch?v=${v}` : null; }
+    const parts = u.pathname.split('/').filter(Boolean);
+    if (parts[0] === 'shorts' && id(parts[1])) return `#/shorts/${parts[1]}`;
+    if (parts[0] === 'live' && id(parts[1])) return `#/watch?v=${parts[1]}`;
+    if (u.searchParams.get('v') && id(u.searchParams.get('v'))) return `#/watch?v=${u.searchParams.get('v')}`;
+    if (u.searchParams.get('list')) return `#/playlist?list=${encodeURIComponent(u.searchParams.get('list'))}&title=${encodeURIComponent('Плейлист')}`;
+    if (parts[0] === 'channel' && /^UC[\w-]{22}$/.test(parts[1] || '')) return `#/channel/${parts[1]}`;
+    return null;
+  }
+
+  // Search history suggestions (stored only on this device), like YouTube's dropdown.
+  const SEARCH_HIST_KEY = 'vh-search-history';
+  const suggestEl = document.createElement('div');
+  suggestEl.className = 'search-suggest hidden'; suggestEl.setAttribute('role', 'listbox');
+  $('searchForm').appendChild(suggestEl);
+  const readSearchHistory = () => { try { return JSON.parse(localStorage.getItem(SEARCH_HIST_KEY) || '[]'); } catch (_) { return []; } };
+  function pushSearchHistory(q) {
+    const list = readSearchHistory().filter((x) => x.toLowerCase() !== q.toLowerCase());
+    list.unshift(q); try { localStorage.setItem(SEARCH_HIST_KEY, JSON.stringify(list.slice(0, 20))); } catch (_) {}
+  }
+  let remoteSuggest = { q: '', items: [] }, suggestTimer = null;
+  function renderSuggest() {
+    const q = searchInput.value.trim().toLowerCase();
+    const hist = readSearchHistory().filter((x) => !q || x.toLowerCase().includes(q)).slice(0, q ? 4 : 8);
+    const remote = q && remoteSuggest.q === q ? remoteSuggest.items.filter((x) => !hist.some((h) => h.toLowerCase() === x.toLowerCase())).slice(0, 8) : [];
+    if (q && remoteSuggest.q !== q) {
+      clearTimeout(suggestTimer);
+      suggestTimer = setTimeout(async () => {
+        try { const d = await api(`/api/suggest?q=${encodeURIComponent(q)}`); remoteSuggest = { q, items: d.items || [] }; if (searchInput.value.trim().toLowerCase() === q) renderSuggest(); } catch (_) {}
+      }, 180);
+    }
+    if ((!hist.length && !remote.length) || document.activeElement !== searchInput) { suggestEl.classList.add('hidden'); return; }
+    suggestEl.innerHTML = hist.map((x) => `<button type="button" data-q="${esc(x)}">${icon('history')}<span>${esc(x)}</span><span class="del" data-del="${esc(x)}" title="Удалить">×</span></button>`).join('')
+      + remote.map((x) => `<button type="button" data-q="${esc(x)}">${icon('search')}<span>${esc(x)}</span><span class="fill" data-fill="${esc(x)}" title="Подставить">↖</span></button>`).join('');
+    suggestEl.classList.remove('hidden');
+  }
+  searchInput.addEventListener('focus', renderSuggest);
+  searchInput.addEventListener('input', renderSuggest);
+  searchInput.addEventListener('blur', () => setTimeout(() => suggestEl.classList.add('hidden'), 180));
+  suggestEl.addEventListener('mousedown', (e) => e.preventDefault());
+  suggestEl.addEventListener('click', (e) => {
+    const del = e.target.closest('[data-del]');
+    if (del) {
+      const list = readSearchHistory().filter((x) => x !== del.dataset.del);
+      localStorage.setItem(SEARCH_HIST_KEY, JSON.stringify(list)); renderSuggest(); return;
+    }
+    const fill = e.target.closest('[data-fill]');
+    if (fill) { searchInput.value = fill.dataset.fill + ' '; searchInput.focus(); renderSuggest(); return; }
+    const b = e.target.closest('[data-q]'); if (!b) return;
+    searchInput.value = b.dataset.q; suggestEl.classList.add('hidden');
+    $('searchForm').requestSubmit();
+  });
   $('searchForm').addEventListener('submit', (e) => {
     e.preventDefault();
     const q = searchInput.value.trim();
     if (q.length < 2) { toast('Введи хотя бы 2 символа'); return; }
+    pushSearchHistory(q); suggestEl.classList.add('hidden');
+    const link = parseYouTubeLink(q);
+    if (link) { searchInput.blur(); document.body.classList.remove('search-active'); location.hash = link; return; }
     searchInput.blur();
     document.body.classList.remove('search-active');
     location.hash = `#/results?q=${encodeURIComponent(q)}`;
@@ -611,9 +695,13 @@
     state.results.filters[sel.dataset.filter] = sel.value;
     if (state.results.q) runSearch(state.results.q);
   }));
+  let searchSeq = 0;
   async function runSearch(q, append = false) {
     const r = state.results;
-    if (r.loading) return;
+    // A new query must never be dropped because the previous one is still loading
+    // (that was the "search sometimes does nothing" bug). Only paging waits.
+    if (append && r.loading) return;
+    const seq = ++searchSeq;
     if (!append) {
       Object.assign(r, { q, token: null, items: [] });
       $('resultsTitle').textContent = state.results.channel ? `«${q}» в канале` : `Результаты: «${q}»`;
@@ -624,8 +712,10 @@
     r.loading = true;
     try {
       const data = await api(`/api/search?${searchQueryString(q, append ? r.token : '')}`);
-      if (q !== r.q) return;
+      if (seq !== searchSeq || q !== r.q) return;
+      if (data.notice) toast(data.notice);
       const items = await enrichVideos(data.items || []);
+      if (seq !== searchSeq) return;
       register(items);
       r.items = append ? r.items.concat(items) : items;
       state.lastFeed = r.items;
@@ -637,9 +727,11 @@
       loadChannels(items.map((v) => v.channelId));
       if (typeof data.remainingAppSearches === 'number' && data.remainingAppSearches <= 10) toast(`Осталось поисковых запросов на сутки: ${data.remainingAppSearches}`);
     } catch (err) {
-      if (!append) $('resultsList').innerHTML = emptyHtml('search', 'Не получилось выполнить поиск', err.message);
+      if (seq !== searchSeq) return;
+      if (!append) $('resultsList').innerHTML = emptyHtml('search', 'Не получилось выполнить поиск', err.message, '<button class="btn btn-tonal" id="searchRetry">Повторить</button>');
       else toast(err.message);
-    } finally { r.loading = false; }
+      $('searchRetry')?.addEventListener('click', () => runSearch(q));
+    } finally { if (seq === searchSeq) r.loading = false; }
   }
   observeSentinel('resultsSentinel', () => { if (state.route?.name === 'results' && state.results.items.length) runSearch(state.results.q, true); });
 
@@ -658,7 +750,8 @@
     });
     return ytReady;
   }
-  const playerVars = { playsinline: 1, rel: 0, origin: location.origin, hl: 'ru' };
+  const playerVars = { playsinline: 1, rel: 0, origin: location.origin, hl: 'ru',
+    ...(localStorage.getItem('vh-cc') === '1' ? { cc_load_policy: 1, cc_lang_pref: localStorage.getItem('vh-cc-lang') || 'ru' } : {}) };
   let mainPlayer = null;
   let playbackTimer = null;
   let playbackVideoId = null;
@@ -711,13 +804,30 @@
           }
         }
         playbackLastPosition = position;
+        try { saveResume(playbackVideoId, position, Number(mainPlayer.getDuration?.() || 0)); } catch (_) {}
         if (Date.now() - playbackLastSentAt >= 15000) flushWatchProgress();
       }, 5000);
       return;
     }
     if ([YT.PlayerState.PAUSED, YT.PlayerState.ENDED, YT.PlayerState.CUED].includes(event.data)) {
       stopWatchTracking();
+      if (event.data === YT.PlayerState.PAUSED) {
+        try { saveResume(playbackVideoId, Number(mainPlayer.getCurrentTime?.() || 0), Number(mainPlayer.getDuration?.() || 0)); } catch (_) {}
+      }
       if (event.data === YT.PlayerState.ENDED) {
+        if (localStorage.getItem('vh-autoplay') !== '0' && state.route?.name === 'watch') {
+          const endedId = playbackVideoId;
+          toast('Следующее видео через 3 секунды…');
+          setTimeout(() => {
+            if (state.route?.name !== 'watch' || playbackVideoId !== endedId) return;
+            const queued = window.VH?.queueNext?.();
+            if (queued) { openVideo(queued); return; }
+            const next = qsa('#recoList [data-vid]').find((n) => n.dataset.vid !== endedId && !resumeMap[n.dataset.vid]);
+            next?.click();
+          }, 3000);
+        }
+        delete resumeMap[playbackVideoId];
+        try { localStorage.setItem(RESUME_KEY, JSON.stringify(resumeMap)); } catch (_) {}
         const duration = Number(mainPlayer?.getDuration?.() || 0);
         if (!duration || playbackTotalSeconds >= duration * 0.65) {
           recordVideoEvent('completed', playbackItem, 0, duration);
@@ -746,14 +856,17 @@
       playbackLastPosition = null;
       playbackLastSentAt = Date.now();
     }
+    const resume = resumeMap[videoId];
+    const start = resume && resume.t > 15 ? resume.t : 0;
+    if (start) toast(`Продолжаем с ${Math.floor(start / 60)}:${String(start % 60).padStart(2, '0')}`);
     try {
       const YT = await loadYT();
       if (mainPlayer?.loadVideoById && document.getElementById('ytPlayer')?.tagName === 'IFRAME') {
-        mainPlayer.loadVideoById(videoId);
+        mainPlayer.loadVideoById({ videoId, startSeconds: start });
         return;
       }
       mainPlayer = new YT.Player('ytPlayer', {
-        videoId, host: 'https://www.youtube.com', playerVars: { ...playerVars, autoplay: 1 },
+        videoId, host: 'https://www.youtube.com', playerVars: { ...playerVars, autoplay: 1, start },
         events: {
           onStateChange: onMainPlayerStateChange,
           onError: (e) => { if ([101, 150, 100].includes(e.data)) toast('Автор запретил встраивание этого видео — открой его на YouTube.'); },
@@ -773,6 +886,33 @@
     }
     try { mainPlayer?.pauseVideo?.(); } catch (_) {}
   }
+
+  // Autoplay switch above the recommendations (YouTube's "Автовоспроизведение").
+  (() => {
+    const chips = $('recoChips'); if (!chips) return;
+    const row = document.createElement('label');
+    row.className = 'autoplay-switch';
+    row.innerHTML = '<span>Автовоспроизведение</span><input type="checkbox" role="switch"><i></i>';
+    const box = row.querySelector('input');
+    box.checked = localStorage.getItem('vh-autoplay') !== '0';
+    box.addEventListener('change', () => { localStorage.setItem('vh-autoplay', box.checked ? '1' : '0'); toast(box.checked ? 'Автовоспроизведение включено' : 'Автовоспроизведение выключено'); });
+    chips.parentNode.insertBefore(row, chips);
+  })();
+
+  // YouTube-style keyboard shortcuts on the watch page: K/space pause, J/L ±10 s, ←/→ ±5 s, M mute, 0–9 jump, Shift+N next.
+  document.addEventListener('keydown', (e) => {
+    if (state.route?.name !== 'watch' || !mainPlayer?.getCurrentTime || e.target.closest('input, textarea, [contenteditable]') || e.ctrlKey || e.metaKey || e.altKey) return;
+    const t = Number(mainPlayer.getCurrentTime() || 0), d = Number(mainPlayer.getDuration?.() || 0);
+    const key = e.key.toLowerCase();
+    if (key === 'k' || key === ' ') { e.preventDefault(); mainPlayer.getPlayerState() === 1 ? mainPlayer.pauseVideo() : mainPlayer.playVideo(); }
+    else if (key === 'j') { e.preventDefault(); mainPlayer.seekTo(Math.max(0, t - 10), true); }
+    else if (key === 'l') { e.preventDefault(); mainPlayer.seekTo(t + 10, true); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); mainPlayer.seekTo(Math.max(0, t - 5), true); }
+    else if (e.key === 'ArrowRight') { e.preventDefault(); mainPlayer.seekTo(t + 5, true); }
+    else if (key === 'm') { e.preventDefault(); mainPlayer.isMuted() ? mainPlayer.unMute() : mainPlayer.mute(); }
+    else if (/^[0-9]$/.test(e.key) && d) { e.preventDefault(); mainPlayer.seekTo(d * Number(e.key) / 10, true); }
+    else if (key === 'n' && e.shiftKey) { e.preventDefault(); document.querySelector('#recoList [data-vid]')?.click(); }
+  });
 
   // ---------------------------------------------------------------- Watch page
   function paintRatingButtons() {
@@ -1127,24 +1267,44 @@
   });
 
   // ---------------------------------------------------------------- Shorts
+  // One persistent YouTube player is reused for every Short (loadVideoById). Once the user has
+  // touched the feed, the same iframe keeps its permission to play, so every next Short starts
+  // by itself — no tapping "play" on each clip. The player sits inside the scroll container,
+  // positioned over the active card, so it scrolls together with the feed.
   const feedEl = $('shortsFeed');
+  feedEl.innerHTML = '<div class="shorts-list" id="shortsList"></div>';
+  const listEl = $('shortsList');
+  const SP = {
+    yt: null, ready: null, host: null, vid: null, video: null,
+    sound: localStorage.getItem('vh-shorts-sound') === '1',
+    auto: localStorage.getItem('vh-shorts-auto') === '1',
+    timer: null, watched: 0, lastT: null, loops: 0, dur: 0, userPaused: false, fallback: false, tapTimer: null,
+  };
+  const ICON_SOUND_ON = '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4Z"/><path d="M15.5 9a4.5 4.5 0 0 1 0 6M18 6.5a8 8 0 0 1 0 11"/></svg>';
+  const ICON_SOUND_OFF = '<svg viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4Z"/><path d="m16 9.5 5 5M21 9.5l-5 5"/></svg>';
+
   function shortHtml(v, i) {
     const reaction = state.shorts.reactions[v.videoId] || { likes: 0, dislikes: 0, rating: 'none' };
     const rating = reaction.rating && reaction.rating !== 'none'
       ? reaction.rating : (state.shorts.youtubeRatings[v.videoId] || 'none');
     return `<div class="short" data-idx="${i}">
       <div class="short-stage" id="short-${i}">
-        <img class="short-poster" src="${esc(`https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hq720.jpg`)}" onerror="this.onerror=null;this.src='${esc(thumbFor(v))}'" alt="" loading="lazy">
+        <img class="short-poster" src="${esc(`https://i.ytimg.com/vi/${encodeURIComponent(v.videoId)}/hq720.jpg`)}" onerror="this.onerror=null;this.src='${esc(thumbFor(v))}'" alt="" loading="${i < 3 ? 'eager' : 'lazy'}">
+        <div class="short-tap" aria-hidden="true"></div>
         <button class="short-play" aria-label="Воспроизвести"><span><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7Z"/></svg></span></button>
-        <div class="short-info"><a class="short-channel channel-inline-link" href="${appChannelUrl(v.channelId)}">${avatarHtml(v.channelId, v.channelTitle)}<span>${esc(decodeEntities(v.channelTitle || ''))}</span></a><p>${esc(decodeEntities(v.title))}</p></div>
+        <button class="short-mute ${SP.sound ? '' : 'muted'}" aria-label="Звук">${SP.sound ? ICON_SOUND_ON : ICON_SOUND_OFF}<span class="short-mute-hint">Нажми для звука</span></button>
+        <span class="short-heart" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 20.5s-7.5-4.6-9.2-9.4C1.6 7.6 4 4.5 7.3 4.5c2 0 3.6 1.1 4.7 2.7 1.1-1.6 2.7-2.7 4.7-2.7 3.3 0 5.7 3.1 4.5 6.6-1.7 4.8-9.2 9.4-9.2 9.4Z"/></svg></span>
+        <div class="short-info"><a class="short-channel channel-inline-link" href="${appChannelUrl(v.channelId)}">${avatarHtml(v.channelId, v.channelTitle)}<span>${esc(decodeEntities(v.channelTitle || ''))}</span></a><p>${esc(decodeEntities(v.title))}</p><small class="short-views">${esc(viewsText(v.viewCount))}</small></div>
+        <div class="short-progress" role="slider" aria-label="Позиция"><i></i></div>
       </div>
       <div class="short-rail">
-        <button type="button" class="rail-btn ${rating === 'like' ? 'on' : ''}" data-rating="like" aria-pressed="${rating === 'like'}" title="Оценка в VideoHub"><span>${icon('like')}</span><span class="like-n">${reaction.likes ? compact(reaction.likes) : 'Нравится'}</span></button>
-        <button type="button" class="rail-btn ${rating === 'dislike' ? 'on' : ''}" data-rating="dislike" aria-pressed="${rating === 'dislike'}" title="Оценка в VideoHub"><span>${icon('dislike')}</span><span class="dislike-n">${reaction.dislikes ? compact(reaction.dislikes) : 'Не нравится'}</span></button>
+        <button type="button" class="rail-btn ${rating === 'like' ? 'on' : ''}" data-rating="like" aria-pressed="${rating === 'like'}" title="Нравится"><span>${icon('like')}</span><span class="like-n">${reaction.likes ? compact(reaction.likes) : (v.likeCount ? compact(v.likeCount) : 'Нравится')}</span></button>
+        <button type="button" class="rail-btn ${rating === 'dislike' ? 'on' : ''}" data-rating="dislike" aria-pressed="${rating === 'dislike'}" title="Не нравится"><span>${icon('dislike')}</span><span class="dislike-n">${reaction.dislikes ? compact(reaction.dislikes) : 'Не нрав.'}</span></button>
         <button class="rail-btn" data-rail="comments"><span>${icon('comment')}</span><span class="cm-n">${v.commentCount ? compact(v.commentCount) : 'Комм.'}</span></button>
         <button class="rail-btn" data-rail="share"><span>${icon('share')}</span><span>Поделиться</span></button>
         <button class="rail-btn ${state.favoriteIds.has(v.videoId) ? 'on' : ''}" data-rail="save"><span>${icon('star')}</span><span>Сохранить</span></button>
-        <small class="short-reaction-caption">VideoHub</small>
+        <button class="rail-btn ${SP.auto ? 'on' : ''}" data-rail="auto" title="Автопрокрутка: после конца ролика сразу следующий"><span>${icon('down')}</span><span>Авто</span></button>
+        <button class="rail-btn" data-rail="more"><span>${icon('more')}</span><span>Ещё</span></button>
       </div></div>`;
   }
   async function setShortRating(video, targetRating, button) {
@@ -1197,7 +1357,7 @@
     if (s.loading) return;
     if (append && !s.token) return;
     s.loading = true;
-    if (!append) feedEl.innerHTML = '<div class="short"><div class="short-stage sk"></div></div>';
+    if (!append) { deactivateShort(); listEl.innerHTML = '<div class="short"><div class="short-stage sk"></div></div>'; }
     try {
       const data = await api(`/api/recommendations?kind=shorts${append ? `&pageToken=${encodeURIComponent(s.token)}` : ''}`);
       let items = (data.items || []).map((v) => ({ ...v, kind: 'shorts' }));
@@ -1232,9 +1392,9 @@
       register(items);
       const start = s.items.length;
       s.items = append ? s.items.concat(items) : items;
-      if (!append) feedEl.innerHTML = '';
-      if (!s.items.length) { feedEl.innerHTML = emptyHtml('shorts', 'Shorts не найдены', 'Попробуй позже.'); return; }
-      feedEl.insertAdjacentHTML('beforeend', items.map((v, i) => shortHtml(v, start + i)).join(''));
+      if (!append) listEl.innerHTML = '';
+      if (!s.items.length) { listEl.innerHTML = emptyHtml('shorts', 'Shorts не найдены', 'Попробуй позже.'); return; }
+      listEl.insertAdjacentHTML('beforeend', items.map((v, i) => shortHtml(v, start + i)).join(''));
       qsa('.short', feedEl).slice(start).forEach((n) => shortObserver.observe(n));
       s.token = data.nextPageToken || null;
       s.loaded = true;
@@ -1243,7 +1403,7 @@
         requestAnimationFrame(() => { scrollToShort(0, false); activateShort(0); });
       }
     } catch (err) {
-      if (!append) feedEl.innerHTML = emptyHtml('shorts', 'Не удалось загрузить Shorts', err.message);
+      if (!append) listEl.innerHTML = emptyHtml('shorts', 'Не удалось загрузить Shorts', err.message);
       else toast(err.message);
     } finally { s.loading = false; }
   }
@@ -1256,10 +1416,10 @@
     const s = state.shorts;
     const existing = s.items.findIndex((x) => x.videoId === videoId);
     if (existing >= 0) { scrollToShort(existing, false); setTimeout(() => activateShort(existing), 120); return; }
+    deactivateShort();
     s.items.unshift(v);
-    feedEl.innerHTML = s.items.map(shortHtml).join('');
+    listEl.innerHTML = s.items.map(shortHtml).join('');
     qsa('.short', feedEl).forEach((n) => shortObserver.observe(n));
-    s.active = -1;
     scrollToShort(0, false);
     setTimeout(() => activateShort(0), 120);
   }
@@ -1267,50 +1427,166 @@
     entries.forEach((e) => { if (e.isIntersecting && e.intersectionRatio > .6) activateShort(Number(e.target.dataset.idx)); });
   }, { root: feedEl, threshold: [.6] });
 
-  async function activateShort(i) {
-    const s = state.shorts;
-    if (s.active === i || state.route?.name !== 'shorts') return;
-    deactivateShort();
-    s.active = i;
-    const v = s.items[i];
-    const stage = $(`short-${i}`);
-    if (!v || !stage) return;
-    const holder = document.createElement('div');
-    holder.className = 'short-player'; holder.id = `short-player-${i}`;
-    stage.appendChild(holder);
-    stage.classList.add('playing');
-    try {
-      const YT = await loadYT();
-      if (s.active !== i) return;
-      s.player = new YT.Player(holder.id, {
-        videoId: v.videoId, host: 'https://www.youtube.com',
-        playerVars: { ...playerVars, autoplay: 1, mute: 1, playsinline: 1, loop: 1, playlist: v.videoId, controls: 1, modestbranding: 1 },
+  function placeShortsHost(stage) {
+    if (!SP.host || !stage) return;
+    const f = feedEl.getBoundingClientRect(), r = stage.getBoundingClientRect();
+    Object.assign(SP.host.style, {
+      top: `${r.top - f.top + feedEl.scrollTop}px`, left: `${r.left - f.left + feedEl.scrollLeft}px`,
+      width: `${r.width}px`, height: `${r.height}px`, borderRadius: getComputedStyle(stage).borderRadius,
+    });
+  }
+  new ResizeObserver(() => { if (state.shorts.active >= 0) placeShortsHost($(`short-${state.shorts.active}`)); }).observe(feedEl);
+
+  function ensureShortsPlayer(videoId) {
+    if (SP.ready) return SP.ready;
+    SP.host = document.createElement('div');
+    SP.host.className = 'shorts-player-host';
+    SP.host.innerHTML = '<div id="shortsYT"></div>';
+    feedEl.appendChild(SP.host);
+    SP.ready = loadYT().then((YT) => new Promise((resolve) => {
+      SP.vid = videoId;
+      SP.yt = new YT.Player('shortsYT', {
+        videoId, host: 'https://www.youtube.com',
+        playerVars: { ...playerVars, autoplay: 1, mute: 1, controls: 0, disablekb: 1, fs: 0, iv_load_policy: 3, modestbranding: 1, rel: 0, playsinline: 1 },
         events: {
-          onReady: (ev) => { try { ev.target.mute(); ev.target.playVideo(); } catch (_) {} },
-          onError: () => toast('Этот ролик нельзя воспроизвести во встроенном плеере'),
+          onReady: () => resolve(SP.yt),
+          onStateChange: onShortState,
+          onError: onShortError,
         },
       });
+    })).catch((err) => { SP.ready = null; SP.host?.remove(); SP.host = null; throw err; });
+    return SP.ready;
+  }
+  function activeStage() { return $(`short-${state.shorts.active}`); }
+  function paintMute() {
+    qsa('.short-mute', listEl).forEach((b) => { b.classList.toggle('muted', !SP.sound); b.innerHTML = (SP.sound ? ICON_SOUND_ON : ICON_SOUND_OFF) + '<span class="short-mute-hint">Нажми для звука</span>'; });
+  }
+  function applySound() {
+    if (!SP.yt) return;
+    try { if (SP.sound) { SP.yt.unMute(); SP.yt.setVolume?.(100); } else SP.yt.mute(); } catch (_) {}
+  }
+  function setSound(on) {
+    SP.sound = !!on; localStorage.setItem('vh-shorts-sound', SP.sound ? '1' : '0');
+    applySound(); paintMute();
+    if (SP.sound) { try { SP.yt?.playVideo(); } catch (_) {} }
+  }
+  function onShortState(e) {
+    const YT = window.YT; const stage = activeStage();
+    if (!YT || !stage) return;
+    if (e.data === YT.PlayerState.PLAYING) {
+      SP.host?.classList.add('visible');
+      stage.classList.remove('loading', 'blocked', 'paused');
+      SP.userPaused = false;
+      try { SP.dur = Number(SP.yt.getDuration() || SP.dur); } catch (_) {}
+    } else if (e.data === YT.PlayerState.PAUSED) {
+      if (SP.userPaused) stage.classList.add('paused');
+    } else if (e.data === YT.PlayerState.ENDED) {
+      SP.loops += 1;
+      if (SP.video && SP.loops <= 3) recordVideoEvent('loop', SP.video, 0, SP.dur);
+      if (SP.auto) { scrollToShort(state.shorts.active + 1); return; }
+      try { SP.yt.seekTo(0, true); SP.yt.playVideo(); } catch (_) {}
+    }
+  }
+  function onShortError() {
+    toast('Этот Short нельзя воспроизвести во встроенном плеере — переходим к следующему');
+    const i = state.shorts.active;
+    setTimeout(() => { if (state.shorts.active === i && state.route?.name === 'shorts') scrollToShort(i + 1); }, 1400);
+  }
+  function startShortTracking(v) {
+    finishShortTracking();
+    SP.video = v; SP.watched = 0; SP.lastT = null; SP.loops = 0; SP.dur = durationSec(v.duration) || 0;
+    SP.timer = setInterval(() => {
+      if (!SP.yt?.getCurrentTime) return;
+      let t = 0, d = 0;
+      try { t = Number(SP.yt.getCurrentTime() || 0); d = Number(SP.yt.getDuration() || SP.dur || 0); } catch (_) { return; }
+      if (d) SP.dur = d;
+      if (SP.lastT !== null) { const delta = t - SP.lastT; if (delta > 0 && delta <= 1.5) SP.watched += delta; }
+      SP.lastT = t;
+      const bar = activeStage()?.querySelector('.short-progress i');
+      if (bar && d) bar.style.width = `${Math.min(100, (t / d) * 100)}%`;
+    }, 250);
+  }
+  function finishShortTracking() {
+    if (SP.timer) clearInterval(SP.timer);
+    SP.timer = null;
+    const v = SP.video; if (!v) return;
+    const watched = Math.round(SP.watched), dur = Math.round(SP.dur || 0);
+    if (watched >= 1) recordVideoEvent('watch_progress', v, watched, dur);
+    if (SP.loops > 0 || (dur && watched >= dur * 0.85)) recordVideoEvent('completed', v, watched, dur);
+    else if (watched < 3 && dur > 8) recordVideoEvent('skipped', v, watched, dur);
+    SP.video = null;
+  }
+  async function activateShort(i) {
+    const s = state.shorts;
+    if (state.route?.name !== 'shorts') return;
+    const v = s.items[i]; const stage = $(`short-${i}`);
+    if (!v || !stage) return;
+    if (s.active === i && SP.video?.videoId === v.videoId) return;
+    if (s.active >= 0 && s.active !== i) $(`short-${s.active}`)?.classList.remove('playing', 'loading', 'paused', 'blocked');
+    s.active = i;
+    stage.classList.add('playing', 'loading');
+    stage.querySelector('.short-progress i')?.style.setProperty('width', '0%');
+    startShortTracking(v);
+    try {
+      const yt = await ensureShortsPlayer(v.videoId);
+      if (s.active !== i) return;
+      placeShortsHost(stage);
+      if (SP.vid !== v.videoId) {
+        SP.host.classList.remove('visible');
+        SP.vid = v.videoId;
+        yt.loadVideoById({ videoId: v.videoId });
+      }
+      applySound();
+      try { yt.playVideo(); } catch (_) {}
+      // Autoplay guard: if the browser blocked sound, fall back to muted; if even that
+      // is blocked (first open, no gesture yet), show the play button.
+      setTimeout(() => {
+        if (s.active !== i || !SP.yt) return;
+        const st = SP.yt.getPlayerState?.();
+        if (st === 1 || st === 3) return;
+        if (SP.sound && !SP.yt.isMuted?.()) { try { SP.yt.mute(); SP.yt.playVideo(); } catch (_) {} SP.sound = false; paintMute(); }
+        setTimeout(() => {
+          const st2 = SP.yt?.getPlayerState?.();
+          if (s.active === i && st2 !== 1 && st2 !== 3) stage.classList.add('blocked');
+        }, 1200);
+      }, 1800);
     } catch (_) {
-      holder.outerHTML = `<iframe class="short-player" src="https://www.youtube.com/embed/${encodeURIComponent(v.videoId)}?enablejsapi=1&playsinline=1&autoplay=1&mute=1&loop=1&playlist=${encodeURIComponent(v.videoId)}&origin=${encodeURIComponent(location.origin)}" allow="autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen></iframe>`;
+      // IFrame API unavailable: plain embed in the card (still the official player).
+      stage.querySelectorAll('iframe').forEach((n) => n.remove());
+      stage.insertAdjacentHTML('beforeend', `<iframe class="short-player" src="https://www.youtube.com/embed/${encodeURIComponent(v.videoId)}?playsinline=1&autoplay=1&mute=1&loop=1&playlist=${encodeURIComponent(v.videoId)}" allow="autoplay; encrypted-media; picture-in-picture; web-share" allowfullscreen></iframe>`);
+      stage.classList.remove('loading');
     }
     if (v.title) { api('/api/history', { method: 'POST', body: JSON.stringify(toPayload(v, 'shorts')) }).catch(() => {}); recordVideoEvent('open', v); }
-    if (i >= s.items.length - 3) loadShorts(true);
+    if (i >= s.items.length - 4) loadShorts(true);
     if (location.hash !== `#/shorts/${v.videoId}`) history.replaceState(null, '', `#/shorts/${v.videoId}`);
   }
   function deactivateShort() {
     const s = state.shorts;
-    try { s.player?.destroy?.(); } catch (_) {}
-    s.player = null;
+    finishShortTracking();
+    try { SP.yt?.pauseVideo?.(); } catch (_) {}
+    SP.host?.classList.remove('visible');
     if (s.active >= 0) {
       const stage = $(`short-${s.active}`);
-      stage?.classList.remove('playing');
-      stage?.querySelectorAll('.short-player, iframe').forEach((n) => n.remove());
+      stage?.classList.remove('playing', 'loading', 'paused', 'blocked');
+      stage?.querySelectorAll('iframe').forEach((n) => n.remove());
     }
     s.active = -1;
   }
+  function toggleShortPause() {
+    const stage = activeStage(); if (!SP.yt || !stage) return;
+    const st = SP.yt.getPlayerState?.();
+    if (st === 1) { SP.userPaused = true; SP.yt.pauseVideo(); stage.classList.add('paused'); }
+    else { SP.userPaused = false; stage.classList.remove('paused', 'blocked'); applySound(); SP.yt.playVideo(); }
+  }
+  function heartBurst(stage) {
+    const h = stage?.querySelector('.short-heart'); if (!h) return;
+    h.classList.remove('pop'); void h.offsetWidth; h.classList.add('pop');
+  }
   function scrollToShort(i, smooth = true) {
     const node = feedEl.querySelector(`.short[data-idx="${i}"]`);
-    if (node) node.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+    // Scroll only the feed: scrollIntoView also scrolled the whole page and hid the top
+    // of the video under the header.
+    if (node) feedEl.scrollTo({ top: node.offsetTop, behavior: smooth ? 'smooth' : 'auto' });
   }
   const currentShortIndex = () => {
     const top = feedEl.scrollTop; const h = feedEl.clientHeight || 1;
@@ -1320,12 +1596,44 @@
   $('shortsNext').addEventListener('click', () => scrollToShort(currentShortIndex() + 1));
   document.addEventListener('keydown', (e) => {
     if (state.route?.name !== 'shorts' || e.target.closest('input, textarea')) return;
-    if (e.key === 'ArrowDown' || e.key === 'j') { e.preventDefault(); scrollToShort(currentShortIndex() + 1); }
-    if (e.key === 'ArrowUp' || e.key === 'k') { e.preventDefault(); scrollToShort(Math.max(0, currentShortIndex() - 1)); }
+    if (e.key === 'ArrowDown') { e.preventDefault(); scrollToShort(currentShortIndex() + 1); }
+    if (e.key === 'ArrowUp') { e.preventDefault(); scrollToShort(Math.max(0, currentShortIndex() - 1)); }
+    if (e.key === ' ' || e.key === 'k') { e.preventDefault(); toggleShortPause(); }
+    if (e.key === 'm') { e.preventDefault(); setSound(!SP.sound); }
   });
   feedEl.addEventListener('click', async (e) => {
     const play = e.target.closest('.short-play');
-    if (play) { const idx = Number(play.closest('.short').dataset.idx); state.shorts.active = -1; activateShort(idx); return; }
+    if (play) {
+      const idx = Number(play.closest('.short').dataset.idx);
+      if (idx === state.shorts.active && SP.yt) { play.closest('.short-stage').classList.remove('blocked', 'paused'); SP.userPaused = false; applySound(); SP.yt.playVideo(); }
+      else activateShort(idx);
+      return;
+    }
+    const mute = e.target.closest('.short-mute');
+    if (mute) { setSound(!SP.sound); return; }
+    const bar = e.target.closest('.short-progress');
+    if (bar && SP.yt?.seekTo) {
+      const r = bar.getBoundingClientRect(); const d = Number(SP.yt.getDuration?.() || SP.dur || 0);
+      if (d) { SP.yt.seekTo(Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * d, true); SP.lastT = null; }
+      return;
+    }
+    const tap = e.target.closest('.short-tap');
+    if (tap) {
+      // Single tap = pause/play, double tap = like (as in YouTube Shorts).
+      const stage = tap.closest('.short-stage');
+      const idx = Number(tap.closest('.short').dataset.idx);
+      if (idx !== state.shorts.active) { activateShort(idx); return; }
+      if (SP.tapTimer) {
+        clearTimeout(SP.tapTimer); SP.tapTimer = null;
+        heartBurst(stage);
+        const video = state.shorts.items[idx];
+        const current = state.shorts.ratings[video?.videoId] || 'none';
+        if (video && current !== 'like') setShortRating(video, 'like', stage.closest('.short').querySelector('[data-rating="like"]'));
+        return;
+      }
+      SP.tapTimer = setTimeout(() => { SP.tapTimer = null; toggleShortPause(); }, 260);
+      return;
+    }
     const ratingButton = e.target.closest('[data-rating]');
     if (ratingButton) {
       const video = state.shorts.items[Number(ratingButton.closest('.short').dataset.idx)];
@@ -1337,6 +1645,12 @@
     if (btn.dataset.rail === 'share') shareVideo(v);
     if (btn.dataset.rail === 'save') { await toggleFavorite(v); }
     if (btn.dataset.rail === 'comments') openShortComments(v);
+    if (btn.dataset.rail === 'auto') {
+      SP.auto = !SP.auto; localStorage.setItem('vh-shorts-auto', SP.auto ? '1' : '0');
+      qsa('[data-rail="auto"]', listEl).forEach((n) => n.classList.toggle('on', SP.auto));
+      toast(SP.auto ? 'Автопрокрутка включена: после конца ролика — следующий' : 'Автопрокрутка выключена: ролик повторяется');
+    }
+    if (btn.dataset.rail === 'more') openCardMenu(v.videoId, btn);
   });
   function syncShortsRail() {
     qsa('.short', feedEl).forEach((n) => {
@@ -1772,11 +2086,75 @@
   $('appleLoginButton').addEventListener('click', () => startOAuth('apple'));
   $('googleConnectButton').addEventListener('click', () => startOAuth('google'));
 
+  // ---------------------------------------------------------------- Session backup
+  // Free Render has no persistent disk: a restart wipes SQLite and every login with it.
+  // The server gives us an encrypted snapshot (account, Google link, likes, favourites…);
+  // we keep it in Telegram CloudStorage (stored by Telegram, per user) or localStorage,
+  // and hand it back if the server forgot us. The client cannot read or forge it.
+  const Backup = {
+    cloud() { try { return tg?.CloudStorage && tg.isVersionAtLeast?.('6.9') ? tg.CloudStorage : null; } catch (_) { return null; } },
+    call(method, ...args) {
+      const cs = this.cloud();
+      return new Promise((resolve) => {
+        if (!cs) { resolve(null); return; }
+        const timer = setTimeout(() => resolve(null), 4000);
+        try { cs[method](...args, (err, value) => { clearTimeout(timer); resolve(err ? null : value); }); }
+        catch (_) { clearTimeout(timer); resolve(null); }
+      });
+    },
+    async read() {
+      const n = Number(await this.call('getItem', 'vh_bk_n')) || 0;
+      if (n > 0 && n <= 10) {
+        const keys = Array.from({ length: n }, (_, i) => `vh_bk_${i}`);
+        const values = await this.call('getItems', keys);
+        if (values && keys.every((k) => values[k])) return keys.map((k) => values[k]).join('');
+      }
+      try { return localStorage.getItem('vh-bk') || null; } catch (_) { return null; }
+    },
+    async write(blob) {
+      try { localStorage.setItem('vh-bk', blob); } catch (_) {}
+      if (!this.cloud()) return;
+      const parts = blob.match(/.{1,4000}/gs) || [];
+      if (parts.length > 10) return;
+      for (let i = 0; i < parts.length; i += 1) await this.call('setItem', `vh_bk_${i}`, parts[i]);
+      await this.call('setItem', 'vh_bk_n', String(parts.length));
+    },
+    async clear() {
+      try { localStorage.removeItem('vh-bk'); } catch (_) {}
+      if (!this.cloud()) return;
+      await this.call('setItem', 'vh_bk_n', '0');
+      await this.call('removeItems', Array.from({ length: 10 }, (_, i) => `vh_bk_${i}`));
+    },
+    lastSave: 0, restoring: null, restoreTried: false,
+    async save(force = false) {
+      if (!force && Date.now() - this.lastSave < 120000) return;
+      this.lastSave = Date.now();
+      try { const data = await api('/api/auth/backup'); if (data.blob) await this.write(data.blob); } catch (_) {}
+    },
+    async restore() {
+      if (this.restoreTried) return false;
+      this.restoreTried = true;
+      const blob = await this.read();
+      if (!blob) return false;
+      try {
+        const res = await api('/api/auth/restore', { method: 'POST', body: JSON.stringify({ blob }) });
+        return !!res.ok && !!res.account;
+      } catch (_) { return false; }
+    },
+  };
+  setInterval(() => { if (localStorage.getItem('videohub-policy') === POLICY_VERSION) Backup.save(); }, 10 * 60 * 1000);
+  document.addEventListener('visibilitychange', () => { if (document.hidden && localStorage.getItem('videohub-policy') === POLICY_VERSION) Backup.save(true); });
+
   async function refreshAccount() {
     const previousAccountId = state.account?.id || null;
     const previousGoogleConnected = state.googleConnected;
     try {
-      const data = await api('/api/account');
+      let data = await api('/api/account');
+      if (!data.authenticated && !previousAccountId && await Backup.restore()) {
+        data = await api('/api/account');
+        if (data.authenticated) toast('Вход восстановлен автоматически');
+      }
+      if (data.authenticated || initData) Backup.save(previousAccountId !== (data.account?.id || null));
       state.account = data.authenticated ? data.account : null;
       state.connections = data.connections || [];
       const googleConnection = state.connections.find((c) => c.provider === 'google');
@@ -1864,6 +2242,7 @@
   async function logout() {
     try {
       await api('/api/auth/logout', { method: 'POST', body: '{}' });
+      await Backup.clear(); Backup.restoreTried = true;
       toast('Вы вышли из аккаунта'); state.subs = null;
       await refreshAccount(); await loadLibraryIds();
     } catch (err) { toast(err.message); }
@@ -1871,12 +2250,12 @@
   $('logoutButton').addEventListener('click', logout);
   $('menuLogout').addEventListener('click', () => { $('accountPopover').classList.add('hidden'); logout(); });
   $('disconnectGoogleButton').addEventListener('click', async () => {
-    try { await api('/api/youtube/disconnect', { method: 'POST', body: '{}' }); toast('Google / YouTube отключён'); state.subs = null; await refreshAccount(); }
+    try { await api('/api/youtube/disconnect', { method: 'POST', body: '{}' }); toast('Google / YouTube отключён'); state.subs = null; await refreshAccount(); Backup.save(true); }
     catch (err) { toast(err.message); }
   });
   $('deleteAccountButton').addEventListener('click', async () => {
     if (!window.confirm('Удалить аккаунт VideoHub, избранное, «Смотреть позже», историю и заметки? Это действие нельзя отменить.')) return;
-    try { await api('/api/account', { method: 'DELETE' }); toast('Аккаунт и данные VideoHub удалены'); state.subs = null; await refreshAccount(); await loadLibraryIds(); }
+    try { await api('/api/account', { method: 'DELETE' }); await Backup.clear(); Backup.restoreTried = true; toast('Аккаунт и данные VideoHub удалены'); state.subs = null; await refreshAccount(); await loadLibraryIds(); }
     catch (err) { toast(err.message); }
   });
 
@@ -1973,6 +2352,13 @@
   }
   window.addEventListener('hashchange', handleRoute);
   if (tg?.BackButton) { try { tg.BackButton.onClick(() => { if (history.length > 1) history.back(); else location.hash = '#/'; }); } catch (_) {} }
+
+  // Hooks for the v9 feature module (static/v9.js).
+  window.VH = Object.assign(window.VH || {}, {
+    api, toast, state, registry, register, openVideo, openSheet, closeSheet, esc, icon, compact, viewsText,
+    timeAgo, decodeEntities, thumbFor, rowHtml, cardHtml, enrichVideos, loadChannels, toPayload, $, qsa, tg,
+    player: () => mainPlayer, shortsPlayer: () => SP.yt, haptic: (t = 'light') => { try { tg?.HapticFeedback?.impactOccurred(t); } catch (_) {} },
+  });
 
   // ---------------------------------------------------------------- Boot
   async function init() {

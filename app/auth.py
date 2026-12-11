@@ -49,9 +49,13 @@ def decrypt_token(value: str | None) -> str | None:
 
 def _set_session(response: RedirectResponse, request: Request, account_id: str) -> None:
     token, expires = create_login_session(account_id)
+    secure = request.url.scheme == "https"
+    # SameSite=None is required for Telegram Web (web.telegram.org), where the Mini App
+    # runs inside a cross-site iframe; with "lax" the browser drops the cookie there and
+    # the user appears logged out on every open.
     response.set_cookie(
         settings.session_cookie, token, max_age=max(1, int(expires - time.time())),
-        httponly=True, secure=request.url.scheme == "https", samesite="lax", path="/",
+        httponly=True, secure=secure, samesite="none" if secure else "lax", path="/",
     )
 
 
@@ -137,7 +141,8 @@ async def logout(request: Request):
         delete_session(token_hash(cookie))
     from fastapi.responses import JSONResponse
     response = JSONResponse({"ok": True})
-    response.delete_cookie(settings.session_cookie, path="/")
+    secure = request.url.scheme == "https"
+    response.delete_cookie(settings.session_cookie, path="/", secure=secure, samesite="none" if secure else "lax")
     return response
 
 
@@ -976,5 +981,84 @@ async def delete_account(request: Request):
         conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
     from fastapi.responses import JSONResponse
     response = JSONResponse({"ok": True})
-    response.delete_cookie(settings.session_cookie, path="/")
+    secure = request.url.scheme == "https"
+    response.delete_cookie(settings.session_cookie, path="/", secure=secure, samesite="none" if secure else "lax")
     return response
+
+
+# ---------------- Session backup / restore (works on free Render without a disk) ----------------
+# The Mini App stores an encrypted snapshot in Telegram CloudStorage (kept by Telegram per user
+# and bot) or, outside Telegram, in localStorage. If the server's SQLite file was wiped by a
+# restart, the app sends the snapshot back and the account, its Google link and the main
+# recommendation signals are recreated. The snapshot is encrypted with a server-side key, so
+# the client can neither read nor forge it.
+
+def _backup_fernet() -> Fernet:
+    import hashlib
+    if settings.token_encryption_key:
+        try:
+            return Fernet(settings.token_encryption_key.encode("ascii"))
+        except (ValueError, TypeError):
+            pass
+    if not settings.bot_token:
+        raise HTTPException(status_code=503, detail="Нет ключа для резервной копии сессии.")
+    key = base64.urlsafe_b64encode(hashlib.sha256(b"videohub-backup:" + settings.bot_token.encode()).digest())
+    return Fernet(key)
+
+
+def _telegram_id(request: Request) -> str | None:
+    from .security import telegram_user_id
+    init_data = request.headers.get("X-Telegram-Init-Data")
+    if not init_data:
+        return None
+    try:
+        return telegram_user_id(init_data, request)
+    except HTTPException:
+        return None
+
+
+@router.get("/api/auth/backup")
+async def session_backup(request: Request):
+    import zlib
+    from .security import current_user
+    from .db import export_account_backup
+    user_id = current_user(request)
+    data = export_account_backup(user_id)
+    if not data:
+        return {"blob": None}
+    data["tg"] = _telegram_id(request)
+    data["at"] = time.time()
+    raw = zlib.compress(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(), 9)
+    # Trim the least important lists if the snapshot gets too big for CloudStorage (8 x 4 KB).
+    for key in ("history", "later", "favorites", "likes", "subs"):
+        if len(raw) < 17000:
+            break
+        data[key] = data.get(key, [])[: len(data.get(key, [])) // 3]
+        raw = zlib.compress(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode(), 9)
+    return {"blob": _backup_fernet().encrypt(raw).decode(), "user": user_id}
+
+
+@router.post("/api/auth/restore")
+async def session_restore(payload: dict[str, Any], request: Request):
+    import zlib
+    from fastapi.responses import JSONResponse
+    from .db import get_account, import_account_backup
+    blob = str(payload.get("blob") or "")
+    if not blob or len(blob) > 40000:
+        raise HTTPException(status_code=400, detail="Нет данных для восстановления.")
+    try:
+        data = json.loads(zlib.decompress(_backup_fernet().decrypt(blob.encode(), ttl=180 * 86400)))
+    except Exception:
+        return JSONResponse({"ok": False, "reason": "invalid"}, status_code=200)
+    tg = _telegram_id(request)
+    if data.get("tg") and tg and str(data["tg"]) != str(tg):
+        return JSONResponse({"ok": False, "reason": "other-user"}, status_code=200)
+    if data.get("tg") and not tg and not settings.dev_mode:
+        return JSONResponse({"ok": False, "reason": "telegram-required"}, status_code=200)
+    user_id = import_account_backup(data)
+    if not user_id:
+        return JSONResponse({"ok": False, "reason": "invalid"}, status_code=200)
+    result = JSONResponse({"ok": True, "account": bool(user_id.startswith("acct_") and get_account(user_id))})
+    if user_id.startswith("acct_") and get_account(user_id):
+        _set_session(result, request, user_id)
+    return result

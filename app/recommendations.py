@@ -1,7 +1,34 @@
-"""Local, per-user recommendation ranking for VideoHub.
+"""Per-user recommendation ranking for VideoHub (v8).
 
-Candidate videos still come from YouTube Data API. This module only ranks and
-filters those candidates; it does not make network requests or change UI data.
+Candidate videos come from the YouTube Data API (search, popular charts,
+channel uploads). This module only builds a user profile from local signals and
+ranks those candidates. It makes no network calls.
+
+The design follows what YouTube publicly says about its own system: it is a
+two-stage pipeline (candidate generation, then ranking) and it optimises for
+viewer *satisfaction*, not raw clicks or minutes. The named signals are watch
+history, search history, subscriptions, likes, dislikes, "Not interested",
+"Don't recommend channel", and session context. For Shorts the strongest
+signals are completion, re-watch (loops) and fast swipe-aways.
+
+What this ranker does:
+
+* Satisfaction score per watched video: watch ratio, completion, loops,
+  likes, saves, minus skips, dislikes and "not interested".
+* Long-term interests (slow decay) and short-term session interests (last
+  ~3 hours, strong weight) are kept separately, so the feed reacts to what the
+  user is watching *now* without forgetting stable interests.
+* Ignored impressions: a video shown several times and never opened is pushed
+  down, and a channel whose videos are repeatedly ignored loses affinity
+  (an implicit "click-through rate" signal).
+* Channel affinity with Bayesian smoothing (few signals = small effect).
+* Preferred video length learnt from satisfied watches.
+* Term matching is TF-IDF weighted over the candidate pool, so generic words
+  that appear in every title do not dominate.
+* Quality prior: smoothed like/view and comment/view rates plus popularity.
+* Freshness with a soft half-life.
+* Re-ranking with MMR diversity, a per-channel cap, and exploration slots
+  (epsilon-greedy) so the feed keeps discovering new topics.
 """
 from __future__ import annotations
 
@@ -14,28 +41,42 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from typing import Any
 
-TOKEN_RE = re.compile(r"[a-zа-яё0-9]{2,}", re.IGNORECASE)
+TOKEN_RE = re.compile(r"[a-zа-яёўқғҳ0-9]{2,}", re.IGNORECASE)
 STOP_WORDS = {
-    "the", "and", "for", "with", "this", "that", "from", "your", "you", "are", "was", "how", "what",
-    "что", "как", "это", "для", "или", "при", "над", "под", "про", "видео", "новый", "новая", "новое",
-    "лучший", "лучшие", "официальный", "официальная", "official", "смотреть", "полная", "версия", "часть",
-    "серия", "выпуск", "на", "по", "из", "в", "и", "а", "но", "не", "за", "от", "до", "без", "the",
-    "все", "всё", "мой", "моя", "его", "ее", "её", "они", "мы", "ты", "он", "она", "это", "этот",
+    "the", "and", "for", "with", "this", "that", "from", "your", "you", "are", "was", "how", "what", "why", "who",
+    "will", "can", "all", "new", "best", "top", "official", "video", "full", "part", "episode", "live", "shorts",
+    "short", "vs", "my", "our", "his", "her", "its", "not", "but", "out", "get", "got", "one", "two", "day",
+    "что", "как", "это", "для", "или", "при", "над", "под", "про", "видео", "новый", "новая", "новое", "новые",
+    "лучший", "лучшие", "официальный", "официальная", "смотреть", "полная", "версия", "часть", "серия",
+    "выпуск", "на", "по", "из", "за", "от", "до", "без", "все", "всё", "мой", "моя", "его", "ее", "её", "они",
+    "мы", "ты", "он", "она", "этот", "эта", "так", "уже", "еще", "ещё", "когда", "где", "кто", "почему", "если",
+    "только", "очень", "просто", "тут", "там", "вот", "бу", "ва", "учун", "билан", "uchun", "bilan", "va",
 }
+SESSION_WINDOW = 3 * 3600
 
 
-def _tokens(value: Any) -> list[str]:
+def tokens(value: Any) -> list[str]:
     if not value:
         return []
-    return [word.casefold() for word in TOKEN_RE.findall(str(value)) if word.casefold() not in STOP_WORDS]
+    out = []
+    for word in TOKEN_RE.findall(str(value)):
+        w = word.casefold()
+        if w not in STOP_WORDS and not w.isdigit():
+            out.append(w)
+    return out
 
 
-def _decay(created_at: float, half_life_days: float = 30.0) -> float:
-    age_days = max(0.0, (time.time() - float(created_at or 0)) / 86400.0)
+# Backward-compatible private name used by older code/tests.
+_tokens = tokens
+
+
+def _decay(created_at: float, half_life_days: float = 30.0, now: float | None = None) -> float:
+    now = now or time.time()
+    age_days = max(0.0, (now - float(created_at or 0)) / 86400.0)
     return math.exp(-math.log(2) * age_days / half_life_days)
 
 
-def _item_from_event(row: dict[str, Any]) -> dict[str, Any]:
+def _item(row: dict[str, Any]) -> dict[str, Any]:
     try:
         value = json.loads(row.get("item_json") or "{}")
         return value if isinstance(value, dict) else {}
@@ -43,257 +84,357 @@ def _item_from_event(row: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
-def build_profile(signals: dict[str, Any]) -> dict[str, Any]:
-    """Build weighted positive/negative topics and video/channel preferences."""
-    positive: Counter[str] = Counter()
+def duration_seconds(value: Any) -> int:
+    match = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", str(value or ""))
+    if not match:
+        return 0
+    d, h, m, s = (int(x or 0) for x in match.groups())
+    return d * 86400 + h * 3600 + m * 60 + s
+
+
+def duration_bucket(seconds: int) -> str:
+    if seconds <= 0:
+        return ""
+    if seconds <= 180:
+        return "short"
+    if seconds <= 240:
+        return "tiny"
+    if seconds <= 1200:
+        return "medium"
+    if seconds <= 3600:
+        return "long"
+    return "xlong"
+
+
+def _add_terms(counter: Counter[str], item: dict[str, Any], weight: float) -> None:
+    if weight == 0:
+        return
+    for word in set(tokens(item.get("title"))):
+        counter[word] += weight * 1.8
+    for word in set(tokens(item.get("channelTitle"))):
+        counter[word] += weight * 0.6
+    for word in set(tokens(item.get("tags") and " ".join(item.get("tags") or []))):
+        counter[word] += weight * 0.9
+    for word in set(tokens(item.get("description"))[:60]):
+        counter[word] += weight * 0.15
+
+
+def build_profile(signals: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    now = now or time.time()
+    long_terms: Counter[str] = Counter()
+    session_terms: Counter[str] = Counter()
     negative: Counter[str] = Counter()
-    subscribed_channels = {
-        str(row.get("channel_id") or "")
-        for row in signals.get("subscriptions", [])
-        if row.get("channel_id")
-    }
-    liked_channels: Counter[str] = Counter()
-    disliked_channels: Counter[str] = Counter()
-    positive_categories: Counter[str] = Counter()
-    negative_categories: Counter[str] = Counter()
+    pos_cat: Counter[str] = Counter()
+    neg_cat: Counter[str] = Counter()
+    channel_pos: Counter[str] = Counter()
+    channel_neg: Counter[str] = Counter()
+    channel_n: Counter[str] = Counter()
+    length_pref: Counter[str] = Counter()
+    hour_cat: Counter[str] = Counter()
     liked_ids: set[str] = set()
     disliked_ids: set[str] = set()
     ignored_channels: set[str] = set()
-    recently_watched: set[str] = set()
-    latest_watch_activity: dict[str, float] = {}
-    watch_totals: dict[str, dict[str, float]] = defaultdict(lambda: {"watched": 0.0, "duration": 0.0})
-    liked_documents: list[dict[str, Any]] = []
+    watched_recent: set[str] = set()
+    impressions: Counter[str] = Counter()
+    opened: set[str] = set()
+    impression_channel: dict[str, str] = {}
+    subscribed = {str(r.get("channel_id")) for r in signals.get("subscriptions", []) if r.get("channel_id")}
 
-    # Searches are useful intent signals, but their value fades with time.
-    for row in signals.get("searches", []):
-        age = _decay(float(row.get("last_used") or 0), 24)
-        uses = min(5.0, max(1.0, float(row.get("uses") or 1)))
-        weight = (1.5 + math.log1p(uses)) * age
-        for word in _tokens(row.get("query")):
-            positive[word] += weight
+    docs: dict[str, dict[str, Any]] = {}
+    per_video: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    latest_rating: dict[str, tuple[str, float]] = {}
 
-    # Aggregate watch time once per video to avoid over-counting periodic progress pings.
-    video_docs: dict[str, dict[str, Any]] = {}
-    event_strength: dict[str, dict[str, float]] = defaultdict(lambda: defaultdict(float))
-    newest_event: dict[str, float] = {}
-    latest_rating: dict[str, tuple[str, float, float]] = {}
     for row in signals.get("events", []):
-        video_id = str(row.get("video_id") or "")
-        if not video_id:
+        vid = str(row.get("video_id") or "")
+        if not vid:
             continue
-        item = video_docs.setdefault(video_id, _item_from_event(row))
-        created_at = float(row.get("created_at") or 0)
-        newest_event[video_id] = max(newest_event.get(video_id, 0), created_at)
-        event_type = str(row.get("event_type") or "")
-        decay = _decay(created_at, 32)
-        if event_type == "channel_not_interested":
-            channel_id = str(item.get("channelId") or "")
-            if channel_id:
-                ignored_channels.add(channel_id)
-        if event_type in {"watch_progress", "completed", "skipped"}:
-            latest_watch_activity[video_id] = max(latest_watch_activity.get(video_id, 0), created_at)
-        if event_type == "watch_progress":
-            watch_totals[video_id]["watched"] += max(0.0, float(row.get("watch_seconds") or 0))
-            watch_totals[video_id]["duration"] = max(
-                watch_totals[video_id]["duration"], float(row.get("duration_seconds") or 0)
-            )
-        elif event_type in {"liked", "disliked", "rating_removed"}:
-            old = latest_rating.get(video_id)
-            if old is None or created_at >= old[2]:
-                latest_rating[video_id] = (event_type, decay, created_at)
-        elif event_type == "not_interested":
-            event_strength[video_id]["not_interested"] = max(event_strength[video_id]["not_interested"], 10.0 * decay)
-        elif event_type == "completed":
-            event_strength[video_id]["completed"] = max(event_strength[video_id]["completed"], 6.0 * decay)
-        elif event_type == "skipped":
-            event_strength[video_id]["skipped"] = max(event_strength[video_id]["skipped"], 4.0 * decay)
+        et = str(row.get("event_type") or "")
+        t = float(row.get("created_at") or 0)
+        if et == "impression":
+            impressions[vid] += 1
+            if vid not in impression_channel:
+                impression_channel[vid] = str(_item(row).get("channelId") or "")
+            continue
+        item = docs.get(vid) or _item(row)
+        docs[vid] = item
+        pv = per_video[vid]
+        pv["last"] = max(pv["last"], t)
+        if et in {"open", "watch_progress", "completed"}:
+            opened.add(vid)
+        if et == "open":
+            pv["opens"] += 1
+        elif et == "watch_progress":
+            pv["watched"] += max(0.0, float(row.get("watch_seconds") or 0))
+            pv["duration"] = max(pv["duration"], float(row.get("duration_seconds") or 0))
+        elif et == "completed":
+            pv["completed"] += 1
+        elif et == "loop":
+            pv["loops"] += 1
+        elif et == "skipped":
+            pv["skipped"] += 1
+        elif et == "not_interested":
+            pv["not_interested"] = 1
+        elif et == "channel_not_interested":
+            cid = str(item.get("channelId") or "")
+            if cid:
+                ignored_channels.add(cid)
+        elif et in {"liked", "disliked", "rating_removed"}:
+            old = latest_rating.get(vid)
+            if old is None or t >= old[1]:
+                latest_rating[vid] = (et, t)
 
-    for video_id, (rating, decay, _created_at) in latest_rating.items():
+    # Local VideoHub reactions table is the source of truth for ratings (and survives backups).
+    for row in signals.get("reactions", []):
+        vid = str(row.get("video_id") or "")
+        t = float(row.get("created_at") or 0)
+        rating = "liked" if row.get("rating") == "like" else "disliked" if row.get("rating") == "dislike" else ""
+        if vid and rating:
+            old = latest_rating.get(vid)
+            if old is None or t >= old[1]:
+                latest_rating[vid] = (rating, t)
+            docs.setdefault(vid, _item(row))
+            per_video[vid]["last"] = max(per_video[vid]["last"], t)
+
+    for vid, (rating, _t) in latest_rating.items():
         if rating == "liked":
-            liked_ids.add(video_id)
-            event_strength[video_id]["liked"] = 8.0 * decay
-            channel_id = str(video_docs.get(video_id, {}).get("channelId") or "")
-            if channel_id:
-                liked_channels[channel_id] += 2.8 * decay
+            liked_ids.add(vid)
         elif rating == "disliked":
-            disliked_ids.add(video_id)
-            event_strength[video_id]["disliked"] = 12.0 * decay
-            channel_id = str(video_docs.get(video_id, {}).get("channelId") or "")
-            if channel_id:
-                disliked_channels[channel_id] += 3.5 * decay
+            disliked_ids.add(vid)
 
-    for video_id, item in video_docs.items():
-        decay = _decay(newest_event.get(video_id, 0), 32)
-        strengths = event_strength[video_id]
-        watched = watch_totals[video_id]["watched"]
-        duration = watch_totals[video_id]["duration"]
-        ratio = min(1.0, watched / duration) if duration > 0 else 0.0
-        watch_weight = min(5.0, (watched / 30.0)) * decay
-        positive_weight = (
-            strengths.get("liked", 0) + strengths.get("completed", 0)
-            + max(0.0, ratio - 0.15) * 5.0 * decay + watch_weight
-        )
-        negative_weight = strengths.get("disliked", 0) + strengths.get("not_interested", 0) + strengths.get("skipped", 0)
-        if latest_watch_activity.get(video_id, 0) > time.time() - 21 * 86400:
-            recently_watched.add(video_id)
-        if positive_weight > 0:
-            _add_document_terms(positive, item, positive_weight)
-            category_id = str(item.get("categoryId") or "")
-            if category_id:
-                positive_categories[category_id] += min(8.0, positive_weight)
-        if negative_weight > 0:
-            _add_document_terms(negative, item, negative_weight)
-            category_id = str(item.get("categoryId") or "")
-            if category_id:
-                negative_categories[category_id] += min(10.0, negative_weight)
-        if video_id in liked_ids:
-            liked_documents.append(item)
+    # --- satisfaction per watched video ---
+    for vid, pv in per_video.items():
+        item = docs.get(vid, {})
+        last = pv["last"]
+        long_decay = _decay(last, 45, now)
+        dur = pv["duration"] or duration_seconds(item.get("duration"))
+        ratio = min(1.0, pv["watched"] / dur) if dur > 0 else 0.0
+        sat = 0.0
+        sat += 2.5 * max(0.0, ratio - 0.1)
+        sat += min(3.0, pv["watched"] / 120.0)
+        sat += 2.5 * min(1.0, pv["completed"])
+        sat += 1.2 * min(3.0, pv["loops"])
+        sat += 0.6 * max(0.0, min(3.0, pv["opens"] - 1))  # came back to it
+        if vid in liked_ids:
+            sat += 5.0
+        neg = 0.0
+        neg += 3.0 * min(2.0, pv["skipped"])
+        neg += 9.0 * pv["not_interested"]
+        if vid in disliked_ids:
+            neg += 10.0
+        cid = str(item.get("channelId") or "")
+        cat = str(item.get("categoryId") or "")
+        if sat > 0:
+            _add_terms(long_terms, item, sat * long_decay)
+            if now - last < SESSION_WINDOW:
+                _add_terms(session_terms, item, sat)
+            if cat:
+                pos_cat[cat] += min(8.0, sat) * long_decay
+                hour = datetime.fromtimestamp(last).hour
+                hour_cat[f"{hour // 3}:{cat}"] += 1
+            if cid:
+                channel_pos[cid] += min(6.0, sat) * long_decay
+            bucket = duration_bucket(int(dur))
+            if bucket and sat >= 2:
+                length_pref[bucket] += long_decay
+        if neg > 0:
+            _add_terms(negative, item, neg * _decay(last, 60, now))
+            if cat:
+                neg_cat[cat] += min(10.0, neg) * 0.5
+            if cid:
+                channel_neg[cid] += min(10.0, neg)
+        if cid:
+            channel_n[cid] += 1
+        if now - last < 30 * 86400 and (pv["watched"] > 5 or pv["completed"] or pv["opens"]):
+            watched_recent.add(vid)
 
-    # Recent legacy history can seed the model after an upgrade. It is weak and
-    # decays quickly; old history remains a suppression list, not a stale interest.
+    # Ignored impressions = implicit low click-through rate.
+    ignored_impressions = {vid: n for vid, n in impressions.items() if vid not in opened and n >= 2}
+    for vid, n in ignored_impressions.items():
+        cid = impression_channel.get(vid)
+        if cid:
+            channel_neg[cid] += 0.35 * min(4, n)
+
+    for row in signals.get("searches", []):
+        age = _decay(float(row.get("last_used") or 0), 14, now)
+        uses = min(6.0, max(1.0, float(row.get("uses") or 1)))
+        weight = (1.4 + math.log1p(uses)) * age
+        for word in tokens(row.get("query")):
+            long_terms[word] += weight
+        if now - float(row.get("last_used") or 0) < SESSION_WINDOW:
+            for word in tokens(row.get("query")):
+                session_terms[word] += 2.5
+
     for row in signals.get("history", []):
         try:
             item = json.loads(row.get("item_json") or "{}")
         except (TypeError, json.JSONDecodeError):
             item = {}
         if isinstance(item, dict):
-            weight = 0.65 * _decay(float(row.get("watched_at") or 0), 24)
-            if weight >= 0.04:
-                _add_document_terms(positive, item, weight)
-
-    # Personal collections carry a clear but smaller preference signal than an explicit rating.
+            w = 0.5 * _decay(float(row.get("watched_at") or 0), 21, now)
+            if w > 0.04:
+                _add_terms(long_terms, item, w)
     for item in signals.get("favorites", []):
-        _add_document_terms(positive, item, 3.0)
+        _add_terms(long_terms, item, 2.5)
+        if item.get("channelId"):
+            channel_pos[str(item["channelId"])] += 1.5
     for item in signals.get("watchLater", []):
-        _add_document_terms(positive, item, 1.1)
-
-    # A little channel information helps discover related creators without making the feed one-channel-only.
+        _add_terms(long_terms, item, 1.0)
     for row in signals.get("subscriptions", []):
-        for word in _tokens(row.get("title")):
-            positive[word] += 0.25
+        for word in tokens(row.get("title")):
+            long_terms[word] += 0.2
+
+    # Bayesian-smoothed channel affinity: (pos - neg) / (n + prior)
+    affinity: dict[str, float] = {}
+    for cid in set(channel_pos) | set(channel_neg):
+        affinity[cid] = (channel_pos[cid] - channel_neg[cid]) / (channel_n[cid] + 2.0) * 2.0
+
+    total_len = sum(length_pref.values())
+    length_share = {k: v / total_len for k, v in length_pref.items()} if total_len >= 2 else {}
 
     return {
-        "positive": positive,
+        "positive": long_terms,
+        "session": session_terms,
         "negative": negative,
-        "positiveCategories": positive_categories,
-        "negativeCategories": negative_categories,
-        "likedChannels": liked_channels,
-        "dislikedChannels": disliked_channels,
+        "positiveCategories": pos_cat,
+        "negativeCategories": neg_cat,
+        "channelAffinity": affinity,
+        "likedChannels": Counter({c: v for c, v in affinity.items() if v > 0}),
+        "dislikedChannels": Counter({c: -v for c, v in affinity.items() if v < 0}),
         "ignoredChannels": ignored_channels,
-        "subscribedChannels": subscribed_channels,
+        "subscribedChannels": subscribed,
         "likedIds": liked_ids,
         "dislikedIds": disliked_ids,
-        "recentlyWatched": recently_watched,
-        "likedDocuments": liked_documents[:40],
-        "hasSignals": bool(positive or negative or subscribed_channels),
+        "recentlyWatched": watched_recent,
+        "ignoredImpressions": ignored_impressions,
+        "lengthShare": length_share,
+        "hourCategories": hour_cat,
+        "hasSignals": bool(long_terms or negative or subscribed or affinity),
     }
 
 
-def _add_document_terms(counter: Counter[str], item: dict[str, Any], weight: float) -> None:
-    title = _tokens(item.get("title"))
-    channel = _tokens(item.get("channelTitle"))
-    description = _tokens(item.get("description"))[:80]
-    for word in set(title):
-        counter[word] += weight * 1.8
-    for word in set(channel):
-        counter[word] += weight * 0.65
-    for word in set(description):
-        counter[word] += weight * 0.18
-
-
 def choose_topic(signals: dict[str, Any], profile: dict[str, Any], bucket: str = "") -> str:
-    """Pick one search seed for this visit from several strong interests.
+    """Pick one search seed for this visit (search.list is expensive: 100 units).
 
-    A single old or one-off query must not decide the whole feed, so the seed
-    rotates across a few interests. The choice is stable within one time bucket
-    (for example one hour), so reloading the page does not change the topic.
+    Session interests (what the user searched/watched in the last hours) win.
+    Otherwise rotate across a few durable interests; stable within the bucket.
     """
+    now = time.time()
+    session = [w for w, v in profile.get("session", Counter()).most_common(4) if v >= 2.0]
+    rng = random.Random(f"topic:{bucket}")
+    if len(session) >= 2 and rng.random() < 0.6:
+        return " ".join(session[:3])[:100]
     options: list[tuple[float, str]] = []
     for row in signals.get("searches", []):
         phrase = " ".join(str(row.get("query") or "").split()).strip()[:100]
         if len(phrase) < 2:
             continue
         last_used = float(row.get("last_used") or 0)
-        age_days = max(0.0, (time.time() - last_used) / 86400.0)
+        age_days = max(0.0, (now - last_used) / 86400.0)
         uses = max(1, int(row.get("uses") or 1))
-        if age_days > 21:
+        if age_days > 21 or (uses < 2 and age_days > 1):
             continue
-        # One search is only a weak hint. A repeated or very recent search is a real interest.
-        if uses < 2 and age_days > 1:
-            continue
-        score = (1.0 + math.log1p(min(uses, 8))) * _decay(last_used, 10)
+        score = (1.0 + math.log1p(min(uses, 8))) * _decay(last_used, 10, now)
         if score >= 0.6:
             options.append((score, phrase))
     options.sort(reverse=True)
-    choices = [phrase for _score, phrase in options[:3]]
-    terms = [word for word, weight in profile["positive"].most_common(8) if weight >= 0.25]
+    choices = [p for _s, p in options[:3]]
+    terms = [w for w, v in profile["positive"].most_common(10) if v >= 0.3]
     if len(terms) >= 2:
-        choices.append(" ".join(terms[:3])[:100])
+        choices.append(" ".join(terms[:2])[:100])
+        if len(terms) >= 4:
+            choices.append(" ".join(terms[2:4])[:100])
     if not choices:
         return ""
-    return random.Random(f"topic:{bucket}").choice(choices)[:100]
+    return rng.choice(choices)[:100]
 
 
-def _candidate_score(item: dict[str, Any], profile: dict[str, Any], seen_ids: set[str], base_index: int) -> float:
-    video_id = str(item.get("videoId") or "")
-    title_tokens = set(_tokens(item.get("title")))
-    desc_tokens = set(_tokens(item.get("description")))
-    channel_tokens = set(_tokens(item.get("channelTitle")))
-    positive: Counter[str] = profile["positive"]
-    negative: Counter[str] = profile["negative"]
+def _wilson(pos: float, n: float, z: float = 1.64) -> float:
+    if n <= 0:
+        return 0.0
+    phat = pos / n
+    denom = 1 + z * z / n
+    centre = phat + z * z / (2 * n)
+    margin = z * math.sqrt((phat * (1 - phat) + z * z / (4 * n)) / n)
+    return max(0.0, (centre - margin) / denom)
 
-    score = 0.0
-    score += sum(min(positive[word], 8.0) * (1.35 if word in title_tokens else 0.35 if word in channel_tokens else 0.12)
-                 for word in title_tokens | channel_tokens | desc_tokens)
-    score -= sum(min(negative[word], 10.0) * (1.8 if word in title_tokens else 0.6 if word in channel_tokens else 0.2)
-                 for word in title_tokens | channel_tokens | desc_tokens)
 
-    channel_id = str(item.get("channelId") or "")
-    if channel_id and channel_id in profile["subscribedChannels"]:
-        score += 3.0
-    elif channel_id and channel_id in profile["likedChannels"]:
-        score += min(5.0, profile["likedChannels"][channel_id])
-    if channel_id and channel_id in profile["dislikedChannels"]:
-        score -= min(7.0, profile["dislikedChannels"][channel_id])
-    category_id = str(item.get("categoryId") or "")
-    if category_id:
-        score += min(5.0, profile["positiveCategories"][category_id]) * 0.8
-        score -= min(6.0, profile["negativeCategories"][category_id]) * 0.8
-    if video_id in profile["likedIds"]:
-        score += 2.0  # A liked video is a positive signal, but it should not dominate every refresh.
-    if video_id in profile["dislikedIds"]:
-        score -= 18.0
+def _score(item: dict[str, Any], profile: dict[str, Any], idf: dict[str, float], seen_ids: set[str],
+           base_index: int, kind: str, now: float, hour_slot: int) -> tuple[float, float]:
+    """Return (score, uncertainty)."""
+    vid = str(item.get("videoId") or "")
+    title_t = set(tokens(item.get("title")))
+    chan_t = set(tokens(item.get("channelTitle")))
+    desc_t = set(tokens(item.get("description"))[:60])
+    tag_t = set(tokens(" ".join(item.get("tags") or []))) if item.get("tags") else set()
+    pos, neg, ses = profile["positive"], profile["negative"], profile["session"]
 
-    if video_id in profile["recentlyWatched"]:
+    rel = 0.0
+    for w in title_t | chan_t | desc_t | tag_t:
+        place = 1.35 if w in title_t else 0.8 if w in tag_t else 0.4 if w in chan_t else 0.12
+        g = idf.get(w, 1.0)
+        rel += min(pos[w], 8.0) * place * g
+        rel += min(ses[w], 8.0) * place * g * 1.6
+        rel -= min(neg[w], 10.0) * place * g * 1.4
+    rel /= math.sqrt(max(4, len(title_t) + 0.3 * len(desc_t)))
+    score = rel * 2.2
+
+    cid = str(item.get("channelId") or "")
+    aff = profile["channelAffinity"].get(cid, 0.0)
+    score += max(-7.0, min(5.5, aff))
+    if cid in profile["subscribedChannels"]:
+        score += 2.5
+    known_channel = cid in profile["channelAffinity"] or cid in profile["subscribedChannels"]
+
+    cat = str(item.get("categoryId") or "")
+    if cat:
+        score += min(5.0, profile["positiveCategories"][cat]) * 0.7
+        score -= min(6.0, profile["negativeCategories"][cat]) * 0.7
+        score += min(1.0, profile["hourCategories"].get(f"{hour_slot}:{cat}", 0) * 0.25)
+
+    if vid in profile["likedIds"]:
+        score += 1.0
+    if vid in profile["dislikedIds"]:
+        score -= 25.0
+    if vid in profile["recentlyWatched"]:
+        score -= 5.0
+    if vid in seen_ids:
         score -= 4.0
-    if video_id in seen_ids:
-        score -= 6.0
+    score -= 1.6 * min(4, profile["ignoredImpressions"].get(vid, 0))
+
+    secs = duration_seconds(item.get("duration"))
+    share = profile.get("lengthShare") or {}
+    if share and kind != "shorts":
+        bucket = duration_bucket(secs)
+        if bucket:
+            score += 2.4 * (share.get(bucket, 0.0) - 0.2)
+    if kind == "shorts" and secs:
+        score += 0.6 if secs <= 60 else 0.0  # very short clips get completed more often
 
     published = item.get("publishedAt")
     if published:
         try:
             stamp = datetime.fromisoformat(str(published).replace("Z", "+00:00")).timestamp()
-            age_days = max(0.0, (time.time() - stamp) / 86400.0)
-            # Favor current uploads without excluding evergreen videos outright.
-            score += 4.2 * math.exp(-age_days / 24.0)
-            if age_days > 365:
-                score -= min(2.5, 0.5 + (age_days - 365) / 730.0)
+            age_days = max(0.0, (now - stamp) / 86400.0)
+            score += 3.2 * math.exp(-age_days / 10.0)
+            if age_days > 540:
+                score -= min(2.0, 0.4 + (age_days - 540) / 900.0)
         except (ValueError, TypeError, OverflowError):
             pass
 
-    views = item.get("viewCount")
-    likes = item.get("likeCount")
     try:
-        view_count = max(0, int(views or 0))
-        score += min(1.6, math.log10(view_count + 1) * 0.18)
-        if likes is not None and view_count > 0:
-            score += min(2.2, (int(likes) / view_count) * 22.0)
+        views = max(0, int(item.get("viewCount") or 0))
+        likes = int(item.get("likeCount") or 0)
+        comments = int(item.get("commentCount") or 0)
+        score += min(1.8, math.log10(views + 1) * 0.22)
+        if views >= 50:
+            score += min(2.5, _wilson(likes, views) * 40.0)
+            score += min(0.8, _wilson(comments, views) * 120.0)
     except (ValueError, TypeError, OverflowError):
         pass
 
-    # Keep YouTube's original relevance order as a small signal, not the main ranking.
-    score += max(0.0, 1.0 - base_index * 0.025)
-    return score
+    score += max(0.0, 0.8 - base_index * 0.02)
+    uncertainty = 0.6 if known_channel else 1.4
+    return score, uncertainty
 
 
 def rank_candidates(
@@ -303,58 +444,80 @@ def rank_candidates(
     limit: int = 24,
     seed: str | None = None,
     exclude_ids: set[str] | None = None,
+    kind: str = "videos",
+    profile: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Score, de-duplicate, and re-rank candidates with channel/topic diversity."""
-    profile = build_profile(signals)
+    now = time.time()
+    profile = profile or build_profile(signals, now)
     seen_ids = seen_ids or set()
     exclude_ids = exclude_ids or set()
     unique: dict[str, tuple[int, dict[str, Any]]] = {}
     for index, item in enumerate(candidates):
-        video_id = str(item.get("videoId") or "")
-        channel_id = str(item.get("channelId") or "")
-        if not video_id or video_id in exclude_ids or channel_id in profile["ignoredChannels"]:
+        vid = str(item.get("videoId") or "")
+        cid = str(item.get("channelId") or "")
+        if not vid or vid in exclude_ids or cid in profile["ignoredChannels"] or vid in profile["dislikedIds"]:
             continue
-        current = unique.get(video_id)
-        if current is None or (not current[1].get("viewCount") and item.get("viewCount")):
-            unique[video_id] = (index, item)
+        cur = unique.get(vid)
+        if cur is None or (not cur[1].get("viewCount") and item.get("viewCount")):
+            unique[vid] = (index, item)
 
-    scored: list[tuple[float, int, dict[str, Any]]] = []
+    # IDF over the candidate pool: words in every title carry little information.
+    df: Counter[str] = Counter()
+    for _i, item in unique.values():
+        df.update(set(tokens(item.get("title"))) | set(tokens(item.get("description"))[:60]))
+    n_docs = max(1, len(unique))
+    idf = {w: max(0.25, min(2.0, math.log((1 + n_docs) / (1 + c)) + 0.5)) for w, c in df.items()}
+
     rng = random.Random(seed or f"{time.time_ns()}")
+    hour_slot = datetime.fromtimestamp(now).hour // 3
+    scored: list[tuple[float, float, int, dict[str, Any]]] = []
     for index, item in unique.values():
-        value = _candidate_score(item, profile, seen_ids, index)
-        value += rng.random() * (2.2 if profile["hasSignals"] else 3.5)  # controlled exploration
-        scored.append((value, index, item))
-    scored.sort(key=lambda row: row[0], reverse=True)
+        base, unc = _score(item, profile, idf, seen_ids, index, kind, now, hour_slot)
+        # Thompson-style exploration: unknown channels get wider random spread.
+        noise = rng.gauss(0, unc) if profile["hasSignals"] else rng.random() * 3.0
+        scored.append((base + noise, base, index, item))
+    scored.sort(key=lambda r: r[0], reverse=True)
 
-    # First pass: avoid videos already shown recently when there is a useful alternative.
-    fresh = [row for row in scored if str(row[2].get("videoId")) not in seen_ids]
+    fresh = [r for r in scored if str(r[3].get("videoId")) not in seen_ids]
     if len(fresh) >= min(8, limit):
         scored = fresh
 
+    # Exploration pool: decent quality videos outside the user's known channels/topics.
+    explore_every = 6 if profile["hasSignals"] else 0
+    known = profile["subscribedChannels"] | set(profile["channelAffinity"])
+
+    channel_cap = 1 if kind == "shorts" else 2
     chosen: list[dict[str, Any]] = []
-    channel_counts: Counter[str] = Counter()
-    chosen_tokens: list[set[str]] = []
+    chosen_terms: list[set[str]] = []
+    per_channel: Counter[str] = Counter()
     remaining = scored[:]
     while remaining and len(chosen) < limit:
-        best_pos, best_row, best_value = 0, remaining[0], float("-inf")
-        for pos, row in enumerate(remaining[:60]):
-            value, _idx, item = row
-            channel = str(item.get("channelId") or "")
-            title_terms = set(_tokens(item.get("title")))
-            penalty = max(0, channel_counts[channel] - 1) * 4.5 if channel else 0
-            for existing in chosen_tokens:
-                union = title_terms | existing
-                similarity = len(title_terms & existing) / max(1, len(union))
-                if similarity > 0.62:
-                    penalty += 2.8
-            adjusted = value - penalty
-            if adjusted > best_value:
-                best_pos, best_row, best_value = pos, row, adjusted
-        remaining.pop(best_pos)
-        item = best_row[2]
+        want_explore = explore_every and len(chosen) % explore_every == explore_every - 1
+        best_pos, best_val = -1, float("-inf")
+        for pos, (val, base, _idx, item) in enumerate(remaining[:80]):
+            cid = str(item.get("channelId") or "")
+            if want_explore and cid in known:
+                continue
+            terms = set(tokens(item.get("title")))
+            penalty = 0.0
+            if cid and per_channel[cid] >= channel_cap:
+                penalty += 6.0 * (per_channel[cid] - channel_cap + 1)
+            if chosen and cid and str(chosen[-1].get("channelId") or "") == cid:
+                penalty += 4.0
+            sim = 0.0
+            for other in chosen_terms[-8:]:
+                if terms and other:
+                    sim = max(sim, len(terms & other) / len(terms | other))
+            penalty += 6.0 * max(0.0, sim - 0.35)  # MMR-style redundancy penalty
+            adjusted = (base if want_explore else val) - penalty
+            if adjusted > best_val:
+                best_pos, best_val = pos, adjusted
+        if best_pos < 0:
+            best_pos = 0
+        _v, _b, _i, item = remaining.pop(best_pos)
         chosen.append(item)
-        channel = str(item.get("channelId") or "")
-        if channel:
-            channel_counts[channel] += 1
-        chosen_tokens.append(set(_tokens(item.get("title"))))
+        cid = str(item.get("channelId") or "")
+        if cid:
+            per_channel[cid] += 1
+        chosen_terms.append(set(tokens(item.get("title"))))
     return chosen

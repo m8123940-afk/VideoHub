@@ -40,12 +40,15 @@ from .db import (
 from .security import current_user
 from .auth import router as auth_router
 from .recommendations import build_profile, choose_topic, rank_candidates
+from . import v10
+from .v10 import drop_blocked
 
 BASE_DIR = __import__("pathlib").Path(__file__).resolve().parent
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 app = FastAPI(title="VideoHub API", docs_url=None, redoc_url=None)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 app.include_router(auth_router)
+app.include_router(v10.router)
 POLICY_VERSION = "2026-12-10"
 
 
@@ -63,9 +66,10 @@ async def require_policy_acceptance(request: Request, call_next):
             from .db import renew_session
             new_expiry = time.time() + settings.session_days * 86400
             if renew_session(token_hash(cookie), new_expiry):
+                secure = request.url.scheme == "https"
                 response.set_cookie(
                     settings.session_cookie, cookie, max_age=settings.session_days * 86400,
-                    httponly=True, secure=request.url.scheme == "https", samesite="lax", path="/",
+                    httponly=True, secure=secure, samesite="none" if secure else "lax", path="/",
                 )
         except Exception:
             # Session renewal must never make an otherwise successful request fail.
@@ -74,8 +78,51 @@ async def require_policy_acceptance(request: Request, call_next):
 
 
 @app.on_event("startup")
-def startup() -> None:
+async def startup() -> None:
+    import asyncio as _aio
+    state = await _aio.to_thread(v10.restore_from_postgres)
+    print(f"Postgres backup: {state}")
     init_db()
+    v10.init_v10()
+    v10.start_background(_aio.get_event_loop())
+    # Free Render web services fall asleep after ~15 minutes without inbound traffic,
+    # and the local disk is wiped when they wake up. Pinging our own public URL keeps
+    # the instance awake, so sessions and the database survive between visits.
+    import asyncio
+    import os
+    if settings.webapp_url.startswith("https://") and (os.getenv("RENDER") or os.getenv("KEEP_ALIVE") == "1"):
+        asyncio.get_event_loop().create_task(_keep_alive())
+
+
+async def _keep_alive() -> None:
+    import asyncio
+    url = settings.webapp_url.rstrip("/") + "/health"
+    await asyncio.sleep(60)
+    while True:
+        try:
+            async with httpx.AsyncClient(timeout=20) as client:
+                await client.get(url)
+        except Exception:
+            pass
+        await asyncio.sleep(9 * 60)
+
+
+@app.on_event("shutdown")
+async def shutdown() -> None:
+    try:
+        import asyncio as _aio
+        await _aio.to_thread(v10.save_to_postgres, True)
+    except Exception as exc:
+        print(f"Postgres save on shutdown failed: {exc}")
+
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception) -> JSONResponse:
+    try:
+        await v10.report_exception(request, exc)
+    except Exception:
+        pass
+    return JSONResponse({"detail": "Внутренняя ошибка сервера. Мы уже получили уведомление."}, status_code=500)
 
 
 @app.get("/")
@@ -163,14 +210,19 @@ async def search_videos(
                 user_id, clean_query, settings.daily_search_limit,
                 settings.youtube_project_search_limit, settings.youtube_requests_per_user,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=429, detail=str(exc))
-        except RuntimeError as exc:
-            raise HTTPException(status_code=429, detail=str(exc))
+        except (ValueError, RuntimeError) as exc:
+            # Quota is out: search through videos VideoHub has already seen instead of failing.
+            local = _local_search(clean_query)
+            if not local or page_token:
+                raise HTTPException(status_code=429, detail=str(exc))
+            return {"items": local, "nextPageToken": None, "cached": True, "offline": True,
+                    "notice": "Лимит поиска YouTube на сегодня исчерпан — показаны совпадения из уже загруженных видео.",
+                    "source": "VideoHub cache", "kind": kind}
 
         params: dict[str, Any] = {
-            "part": "snippet", "q": clean_query, "type": "video", "maxResults": 24,
-            "safeSearch": "strict", "key": settings.youtube_api_key,
+            "part": "snippet", "q": clean_query, "type": "video", "maxResults": 25,
+            # "strict" hid many normal results (music, news, games); "moderate" is YouTube's default.
+            "safeSearch": "moderate", "key": settings.youtube_api_key, "relevanceLanguage": "ru",
         }
         params["order"] = order
         if published != "any":
@@ -226,15 +278,25 @@ async def search_videos(
                 "thumbnail": thumbnail, "kind": kind,
             })
         candidate_payload = {"items": items, "nextPageToken": data.get("nextPageToken")}
-        set_cache(cache_key, candidate_payload, max(settings.cache_ttl_seconds, 900))
+        # Same query from anyone reuses results for 6 hours: search costs 100 of 10 000 daily units.
+        set_cache(cache_key, candidate_payload, max(settings.cache_ttl_seconds, int(__import__('os').getenv('SEARCH_CACHE_SECONDS', '21600'))))
+        await v10.check_quota_alert(user_id)
 
-    signals = get_recommendation_signals(user_id)
-    ranked_items = rank_candidates(
-        candidate_payload.get("items", []), signals,
-        seen_ids=get_recently_exposed_video_ids(user_id, days=7),
-        limit=24,
-        seed=f"search:{user_id}:{time.time_ns()}:{clean_query.casefold()}:{page_token or 'first'}",
-    )
+    # Search must answer the query: keep YouTube's order (the old personal re-ranking hid
+    # exact matches and removed "already seen" videos). Personalisation only nudges ties.
+    raw = candidate_payload.get("items", [])
+    seen: set[str] = set()
+    ranked_items = []
+    for item in raw:
+        vid = str(item.get("videoId") or "")
+        if vid and vid not in seen:
+            seen.add(vid)
+            ranked_items.append(item)
+    if order == "relevance" and not channel_id and len(ranked_items) > 3:
+        signals = get_recommendation_signals(user_id)
+        profile = build_profile(signals)
+        aff = profile["channelAffinity"]
+        ranked_items = [x for _i, x in sorted(enumerate(ranked_items), key=lambda r: r[0] - 2.0 * max(-1.0, min(1.0, aff.get(str(r[1].get("channelId") or ""), 0.0) / 3)))]
     quota_status = get_youtube_quota_status(
         user_id,
         user_search_limit=settings.daily_search_limit,
@@ -243,7 +305,7 @@ async def search_videos(
         shared_units_limit=settings.youtube_daily_shared_units,
     )
     return {
-        "items": ranked_items,
+        "items": drop_blocked(user_id, ranked_items),
         "nextPageToken": candidate_payload.get("nextPageToken"),
         "cached": cache_hit,
         "remainingAppSearches": quota_status["remainingUserSearches"],
@@ -253,6 +315,56 @@ async def search_videos(
         "kind": kind,
         "notice": "Короткие ролики до 4 минут; не каждый результат обязательно является Shorts." if kind == "shorts" else None,
     }
+
+
+def _local_search(query: str, limit: int = 24) -> list[dict[str, Any]]:
+    from .db import search_cached_videos
+    return search_cached_videos(query, limit)
+
+
+@app.get("/api/suggest")
+async def suggest(q: str = Query(min_length=1, max_length=100)) -> dict[str, Any]:
+    """YouTube autocomplete (Google suggest endpoint; costs no Data API quota)."""
+    clean = " ".join(q.split())[:100]
+    cache_key = f"suggest::{clean.casefold()}"
+    cached = get_cache(cache_key)
+    if cached is not None:
+        return cached
+    items: list[str] = []
+    try:
+        async with httpx.AsyncClient(timeout=4) as client:
+            r = await client.get("https://suggestqueries.google.com/complete/search",
+                                 params={"client": "firefox", "ds": "yt", "hl": "ru", "q": clean})
+        data = r.json()
+        if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list):
+            items = [str(x)[:100] for x in data[1][:10]]
+    except Exception:
+        items = []
+    payload = {"items": items}
+    set_cache(cache_key, payload, 3600)
+    return payload
+
+
+@app.delete("/api/history")
+async def history_clear(user_id: str = Depends(current_user)) -> dict[str, bool]:
+    from .db import clear_history
+    clear_history(user_id)
+    return {"ok": True}
+
+
+@app.delete("/api/history/{video_id}")
+async def history_delete(video_id: str, user_id: str = Depends(current_user)) -> dict[str, bool]:
+    from .db import clear_history
+    if not VIDEO_ID_RE.fullmatch(video_id):
+        raise HTTPException(status_code=400, detail="Некорректный ID видео.")
+    clear_history(user_id, video_id)
+    return {"ok": True}
+
+
+@app.get("/api/stats")
+async def my_stats(user_id: str = Depends(current_user)) -> dict[str, Any]:
+    from .db import watch_stats
+    return watch_stats(user_id)
 
 
 class ReactionPayload(BaseModel):
@@ -309,6 +421,7 @@ class VideoPayload(BaseModel):
     publishedAt: str = Field(default="", max_length=40)
     thumbnail: str = Field(default="", max_length=1000)
     kind: str = Field(default="videos", pattern="^(videos|shorts)$")
+    duration: str = Field(default="", max_length=20)
 
     def checked(self) -> dict[str, Any]:
         data = self.model_dump()
@@ -318,7 +431,7 @@ class VideoPayload(BaseModel):
 
 
 class VideoEventPayload(BaseModel):
-    eventType: str = Field(pattern="^(impression|open|watch_progress|completed|skipped|liked|disliked|not_interested|channel_not_interested)$")
+    eventType: str = Field(pattern="^(impression|open|watch_progress|completed|loop|skipped|liked|disliked|not_interested|channel_not_interested)$")
     video: VideoPayload
     watchSeconds: float = Field(default=0, ge=0, le=86400)
     durationSeconds: float = Field(default=0, ge=0, le=86400)
@@ -329,6 +442,10 @@ async def recommendation_event(payload: VideoEventPayload, user_id: str = Depend
     save_recommendation_event(
         user_id, payload.eventType, payload.video.checked(), payload.watchSeconds, payload.durationSeconds,
     )
+    if payload.eventType == "channel_not_interested":
+        v = payload.video.checked()
+        if v.get("channelId"):
+            await v10.blocked_add(v10.ChannelPayload(channelId=v["channelId"], title=(v.get("channelTitle") or "")[:200]), user_id)
     return {"ok": True}
 
 
@@ -449,6 +566,34 @@ def _duration_seconds(value: str) -> int:
     return hours * 3600 + minutes * 60 + seconds
 
 
+async def _video_meta(ids: list[str], user_id: str) -> dict[str, dict[str, Any]] | None:
+    """Batch videos.list with a per-video cache. Returns None if YouTube refused."""
+    result: dict[str, dict[str, Any]] = {}
+    missing: list[str] = []
+    for vid in ids:
+        cached = get_cache(f"vmeta::{vid}")
+        if cached is not None:
+            result[vid] = cached
+        else:
+            missing.append(vid)
+    failed = False
+    for start in range(0, len(missing), 50):
+        chunk = missing[start:start + 50]
+        try:
+            data = await _youtube_get("videos", {
+                "part": "snippet,statistics,contentDetails", "id": ",".join(chunk), "hl": "ru",
+            }, user_id)
+        except HTTPException:
+            failed = True
+            break
+        for row in data.get("items", []):
+            item = _video_row(row)
+            if item.get("videoId"):
+                result[item["videoId"]] = item
+                set_cache(f"vmeta::{item['videoId']}", item, 6 * 3600)
+    return None if failed and not result else result
+
+
 def _video_row(row: dict[str, Any]) -> dict[str, Any]:
     snippet = row.get("snippet", {})
     stats = row.get("statistics", {})
@@ -466,6 +611,7 @@ def _video_row(row: dict[str, Any]) -> dict[str, Any]:
         "likeCount": stats.get("likeCount"),
         "commentCount": stats.get("commentCount"),
         "liveBroadcastContent": snippet.get("liveBroadcastContent", "none"),
+        "tags": [str(t)[:40] for t in (snippet.get("tags") or [])[:12]],
     }
 
 
@@ -480,7 +626,7 @@ async def trending(
     cache_key = f"trending::{category or 'all'}::{page_token or 'first'}"
     cached = get_cache(cache_key)
     if cached is not None:
-        return cached
+        return {**cached, "items": drop_blocked(user_id, cached.get("items", []))}
     # No regionCode: do not pin the homepage popular feed to one country.
     params: dict[str, Any] = {"part": "snippet,statistics,contentDetails", "chart": "mostPopular",
                               "hl": "ru", "maxResults": 24}
@@ -498,7 +644,7 @@ async def trending(
     payload = {"items": [_video_row(r) for r in data.get("items", [])],
                "nextPageToken": data.get("nextPageToken"), "source": "YouTube"}
     set_cache(cache_key, payload, settings.cache_ttl_seconds)
-    return payload
+    return {**payload, "items": drop_blocked(user_id, payload["items"])}
 
 
 @app.get("/api/recommendations")
@@ -722,16 +868,17 @@ async def recommendations(
     # Subscriptions plus channels the user liked. Rotated every 15 minutes so new uploads
     # keep arriving without a search call per user.
     subscription_rows = list(signals.get("subscriptions", []))
-    liked_channel_rows = [{"channel_id": cid} for cid, _w in profile["likedChannels"].most_common(8) if cid]
-    channel_pool = subscription_rows + liked_channel_rows
+    liked_channel_rows = [{"channel_id": cid} for cid, _w in profile["likedChannels"].most_common(10) if cid]
+    # Channels the user really enjoys are sampled more often than plain subscriptions.
+    channel_pool = liked_channel_rows * 2 + subscription_rows
     if channel_pool:
         import random as _random
         sample_seed = f"{user_id}:{int(time.time() // 900)}"
         sample_rng = _random.Random(sample_seed)
         chosen_subs = list(channel_pool)
         sample_rng.shuffle(chosen_subs)
-        chosen_subs = chosen_subs[:4]
-        channel_ids = [str(row.get("channel_id")) for row in chosen_subs if row.get("channel_id")]
+        channel_ids = list(dict.fromkeys(str(row.get("channel_id")) for row in chosen_subs if row.get("channel_id")))
+        channel_ids = [cid for cid in channel_ids if cid not in profile.get("ignoredChannels", set())][:5]
         uploads_map: dict[str, str] = {}
         missing_channels = []
         for channel_id in channel_ids:
@@ -782,23 +929,17 @@ async def recommendations(
 
     # Enrich candidates in one batched videos.list call (50 IDs max), then rank
     # locally. The metadata cache makes this cheap on repeated opens.
-    unique_ids = list(dict.fromkeys(str(item.get("videoId")) for item in candidates if item.get("videoId")))[:50]
-    if unique_ids:
-        video_key = "recommendation-video-details::" + ",".join(sorted(unique_ids))
-        detail_payload = get_cache(video_key)
-        if detail_payload is None:
-            try:
-                detail_payload = await _youtube_get("videos", {
-                    "part": "snippet,statistics,contentDetails", "id": ",".join(unique_ids), "hl": "ru",
-                }, user_id)
-                detail_payload = {"items": [_video_row(row) for row in detail_payload.get("items", [])]}
-                set_cache(video_key, detail_payload, 1800)
-            except HTTPException as exc:
-                quota_notice = quota_notice or str(exc.detail)
-        if detail_payload:
-            detail_map = {item.get("videoId"): item for item in detail_payload.get("items", [])}
-            candidates = [{**item, **{k: v for k, v in detail_map.get(item.get("videoId"), {}).items() if v not in (None, "")}}
-                          for item in candidates]
+    # Enrich every candidate (duration, stats, category, tags). Each video's metadata is
+    # cached on its own, so only unseen IDs cost quota: one videos.list call per 50 IDs.
+    unique_ids = list(dict.fromkeys(str(item.get("videoId")) for item in candidates if item.get("videoId")))[:150]
+    detail_map = await _video_meta(unique_ids, user_id)
+    if detail_map is None:
+        quota_notice = quota_notice or "Часть данных о видео не загрузилась (квота YouTube)."
+        detail_map = {}
+    candidates = [{**item, **{k: v for k, v in detail_map.get(item.get("videoId"), {}).items() if v not in (None, "")}}
+                  for item in candidates]
+    # Live and upcoming broadcasts do not belong in the regular feed (they cannot be ranked by watch time).
+    candidates = [c for c in candidates if c.get("liveBroadcastContent", "none") in ("none", "", None)]
 
     if kind == "shorts":
         candidates = [c for c in candidates if 0 < _duration_seconds(str(c.get("duration") or "")) <= 180]
@@ -819,13 +960,13 @@ async def recommendations(
     ranked = rank_candidates(
         candidates, signals, seen_ids=seen_ids, limit=24,
         seed=f"{user_id}:{time.time_ns()}:{chosen_topic}",
-        exclude_ids=watched_ids | suppress_recent,
+        exclude_ids=watched_ids | suppress_recent, kind=kind, profile=profile,
     )
     for item in ranked:
         save_recommendation_event(user_id, "impression", item)
 
     return {
-        "items": ranked,
+        "items": drop_blocked(user_id, ranked),
         "nextPageToken": next_page_token,
         "source": "VideoHub personalized ranking",
         "kind": kind,
