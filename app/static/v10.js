@@ -26,7 +26,7 @@
   }
   function markSegments() {
     const box = document.querySelector('.v10-sb'); if (!box) return;
-    box.innerHTML = `🛡 Пропущу ${sb.segs.length} ${sb.segs.length === 1 ? 'рекламную вставку' : 'вставки'}: ${sb.segs.map((s) => `<a href="#" class="ts" data-seek="${Math.floor(s.segment[0])}">${clock(s.segment[0])}</a>`).join(', ')}`;
+    box.innerHTML = `${VH.icon('skip')}Пропущу ${sb.segs.length} ${sb.segs.length === 1 ? 'рекламную вставку' : 'вставки'}: ${sb.segs.map((s) => `<a href="#" class="ts" data-seek="${Math.floor(s.segment[0])}">${clock(s.segment[0])}</a>`).join(', ')}`;
     box.classList.remove('hidden');
   }
 
@@ -50,7 +50,7 @@
     if (!chapters.length) return;
     const desc = $('descBox'); if (!desc) return;
     const box = document.createElement('section'); box.className = 'v10-chapters panel';
-    box.innerHTML = `<div class="v10-ch-head"><b>📑 Главы</b><small>${chapters.length}</small></div><div class="v10-ch-list">${chapters.map((c, i) => `<button class="v10-ch" data-i="${i}"><span>${clock(c.t)}</span>${esc(c.title)}</button>`).join('')}</div>`;
+    box.innerHTML = `<div class="v10-ch-head"><b>${VH.icon('list')}Главы</b><small>${chapters.length}</small></div><div class="v10-ch-list">${chapters.map((c, i) => `<button class="v10-ch" data-i="${i}"><span>${clock(c.t)}</span>${esc(c.title)}</button>`).join('')}</div>`;
     desc.parentNode.insertBefore(box, desc);
     box.addEventListener('click', (e) => {
       const b = e.target.closest('.v10-ch'); if (!b) return;
@@ -92,7 +92,7 @@
       if (t >= a && t < b - 0.5 && !sb.skipped.has(s.UUID)) {
         sb.skipped.add(s.UUID);
         try { p.seekTo(b, true); } catch (_) {}
-        toast(`⏭ Пропущена ${SB_CATS[s.category] || 'вставка'} (${Math.round(b - a)} с)`);
+        toast(`Пропущена ${SB_CATS[s.category] || 'вставка'} (${Math.round(b - a)} с)`);
         VH.haptic('light');
       }
     }
@@ -118,8 +118,8 @@
     await loadLists();
     const title = () => VH.decodeEntities(state.channelPage?.profile?.title || '');
     const draw = () => {
-      box.innerHTML = `<button class="btn ${alerts.has(id) ? 'btn-primary' : 'btn-tonal'} pill" data-c="bell">${alerts.has(id) ? '🔔 Уведомления вкл.' : '🔕 Уведомлять'}</button>
-        <button class="btn btn-outline pill" data-c="hide">${blocked.has(id) ? '👁 Показывать канал' : '🚫 Скрыть канал'}</button>`;
+      box.innerHTML = `<button class="btn ${alerts.has(id) ? 'btn-primary' : 'btn-tonal'} pill" data-c="bell">${VH.icon('bell')}${alerts.has(id) ? 'Уведомления вкл.' : 'Уведомлять'}</button>
+        <button class="btn btn-outline pill" data-c="hide">${VH.icon('block')}${blocked.has(id) ? 'Показывать канал' : 'Скрыть канал'}</button>`;
     };
     draw();
     box.onclick = async (e) => {
@@ -128,7 +128,7 @@
       try {
         if (b.dataset.c === 'bell') {
           if (alerts.has(id)) { await api(`/api/channel-alerts/${id}`, { method: 'DELETE' }); alerts.delete(id); toast('Уведомления выключены'); }
-          else { await api('/api/channel-alerts', { method: 'POST', body: JSON.stringify({ channelId: id, title: title() }) }); alerts.add(id); toast('🔔 Бот напишет, когда выйдет новое видео'); VH.haptic('medium'); }
+          else { await api('/api/channel-alerts', { method: 'POST', body: JSON.stringify({ channelId: id, title: title() }) }); alerts.add(id); toast('Бот напишет, когда выйдет новое видео'); VH.haptic('medium'); }
         } else if (blocked.has(id)) { await api(`/api/blocked-channels/${id}`, { method: 'DELETE' }); blocked.delete(id); toast('Канал снова будет в рекомендациях'); }
         else { await api('/api/blocked-channels', { method: 'POST', body: JSON.stringify({ channelId: id, title: title() }) }); blocked.add(id); toast('Канал скрыт из рекомендаций, поиска и трендов'); }
       } catch (err) { toast(err.message); }
@@ -148,8 +148,8 @@
         ${row('vh-ryd', 'Показывать дизлайки', 'Примерное число с YouTube (Return YouTube Dislike)', on('vh-ryd', true))}
       </div>
       <div class="set-group"><h4>Каналы</h4>
-        <button class="menu-item" data-a10="alerts">🔔 Уведомления о новых видео</button>
-        <button class="menu-item" data-a10="blocked">🚫 Скрытые каналы</button>
+        <button class="menu-item" data-a10="alerts">${VH.icon('bell')}Уведомления о новых видео</button>
+        <button class="menu-item" data-a10="blocked">${VH.icon('block')}Скрытые каналы</button>
       </div>
       <div class="set-group"><h4>Лимиты YouTube</h4><div id="v10Quota" class="v10-quota"><div class="spinner"></div></div></div>`;
     host.addEventListener('change', (e) => {
@@ -177,7 +177,7 @@
       const items = (await api(url)).items || [];
       const body = $('sheetBody');
       body.innerHTML = items.length ? items.map((c) => `<div class="v10-li"><a href="#/channel/${esc(c.channelId)}">${esc(VH.decodeEntities(c.title || c.channelId))}</a><button class="btn btn-outline pill" data-del="${esc(c.channelId)}">${kind === 'alerts' ? 'Выключить' : 'Вернуть'}</button></div>`).join('')
-        : `<p class="muted">${kind === 'alerts' ? 'Открой канал и нажми «🔕 Уведомлять» — бот напишет в Telegram, когда выйдет новое видео.' : 'Скрытых каналов нет. Скрыть канал можно в меню ⋮ у видео или на странице канала.'}</p>`;
+        : `<p class="muted">${kind === 'alerts' ? 'Открой канал и нажми «Уведомлять» — бот напишет в Telegram, когда выйдет новое видео.' : 'Скрытых каналов нет. Скрыть канал можно в меню ⋮ у видео или на странице канала.'}</p>`;
       body.onclick = async (e) => {
         const b = e.target.closest('[data-del]'); if (!b) return;
         try { await api(`${url}/${b.dataset.del}`, { method: 'DELETE' }); b.closest('.v10-li').remove(); alerts = null; toast('Готово'); } catch (err) { toast(err.message); }

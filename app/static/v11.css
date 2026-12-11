@@ -1,0 +1,42 @@
+/* VideoHub v11 — cleaner, YouTube-like mobile + new features */
+.v11-edge{position:fixed;left:0;top:0;width:44px;height:44px;border-radius:50%;display:grid;place-items:center;background:var(--surface,#272727);color:var(--text,#fff);box-shadow:0 4px 16px rgba(0,0,0,.35);transform:translate(-60px,-60px);z-index:200;pointer-events:none;transition:background .15s}
+.v11-edge .ic{width:22px;height:22px}
+.v11-edge.ready{background:var(--accent,#3d8bff);color:#fff}
+.v11-hsearch{display:flex;align-items:center;gap:10px;height:40px;padding:0 14px;margin:4px 0 12px;border-radius:999px;background:var(--surface,rgba(127,127,127,.12))}
+.v11-hsearch input{flex:1;border:0;background:transparent;color:inherit;font:inherit;outline:none}
+.v11-hsearch .ic{width:18px;height:18px;opacity:.7}
+.v11-sig{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0}
+.v11-sig div{background:var(--surface,rgba(127,127,127,.12));border-radius:12px;padding:10px;text-align:center}
+.v11-sig b{display:block;font-size:18px}.v11-sig small{opacity:.65;font-size:11px}
+.v11-h{font-size:15px;margin:18px 0 8px}
+.v11-chips{display:flex;flex-wrap:wrap;gap:8px}
+.v11-chips .chip{display:inline-flex;align-items:center;gap:6px}
+.v11-chips .chip .ic{width:14px;height:14px;opacity:.55}
+.v11-chips .muted-chip span{font-size:11px;opacity:.6}
+.v11-ch{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid rgba(127,127,127,.15);color:inherit;text-decoration:none;font-weight:500}
+.v11-ch small{opacity:.55}
+.v11-bar{display:grid;grid-template-columns:1fr auto;gap:4px 10px;margin:8px 0;font-size:13px}
+.v11-bar i{grid-column:1/-1;height:6px;border-radius:9px;background:rgba(127,127,127,.2);overflow:hidden}
+.v11-bar em{display:block;height:100%;background:var(--accent,#3d8bff);border-radius:9px}
+.v11-addmute{display:flex;gap:8px;margin:16px 0 4px}
+.v11-addmute input{flex:1;min-width:0;height:38px;border-radius:999px;border:1px solid rgba(127,127,127,.3);background:transparent;color:inherit;padding:0 14px;font:inherit}
+.v11-kids{margin-left:6px;padding:2px 8px;border-radius:6px;background:#16a34a;color:#fff;font-size:11px;font-weight:700}
+.set-line.col{flex-direction:column;align-items:stretch}
+.set-line.col .seg{margin-top:8px}
+.menu-item .ic{flex:none}
+.v10-sb .ic,.v10-ch-head .ic{width:16px;height:16px;vertical-align:-3px;margin-right:6px}
+.v10-chtools .ic,.v10-sb .ic{flex:none}
+
+/* YouTube-like mobile layout */
+@media (max-width:791px){
+  .grid .card .thumb,.feed-grid .card .thumb{margin:0 -12px;border-radius:0}
+  .card{margin-bottom:6px}
+  .card-title{font-size:14px;line-height:1.35;font-weight:500}
+  .card-meta{font-size:12px}
+  .chips-bar{padding-top:6px;padding-bottom:6px}
+  .chip{height:32px;padding:0 12px;font-size:14px;border-radius:8px}
+  .shelf-head h2{font-size:18px}
+  .pill{height:34px}
+  /* Telegram full screen: header always below the Close / ... buttons */
+  body.tg-full .topbar{background:var(--bg)}
+}

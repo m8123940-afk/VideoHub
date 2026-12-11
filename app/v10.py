@@ -43,6 +43,9 @@ def init_v10() -> None:
             CREATE TABLE IF NOT EXISTS blocked_channels (
                 user_id TEXT NOT NULL, channel_id TEXT NOT NULL, title TEXT,
                 created_at REAL NOT NULL, PRIMARY KEY (user_id, channel_id));
+            CREATE TABLE IF NOT EXISTS muted_terms (
+                user_id TEXT NOT NULL, term TEXT NOT NULL, created_at REAL NOT NULL,
+                PRIMARY KEY (user_id, term));
             CREATE TABLE IF NOT EXISTS channel_alerts (
                 user_id TEXT NOT NULL, chat_id TEXT NOT NULL, channel_id TEXT NOT NULL,
                 title TEXT, last_video_id TEXT, checked_at REAL NOT NULL DEFAULT 0,
@@ -343,3 +346,85 @@ def start_background(loop: asyncio.AbstractEventLoop) -> None:
         loop.create_task(_sync_loop())
     if settings.bot_token and settings.youtube_api_key:
         loop.create_task(_alerts_loop())
+
+
+# ----------------------------------------------------------------------------- v11: interests, channel visits
+def muted_terms(user_id: str) -> list[str]:
+    try:
+        with connect() as conn:
+            return [r[0] for r in conn.execute("SELECT term FROM muted_terms WHERE user_id=?", (user_id,))]
+    except sqlite3.Error:
+        return []
+
+
+class VisitPayload(BaseModel):
+    channelId: str = Field(pattern=r"^UC[A-Za-z0-9_-]{22}$")
+    channelTitle: str = Field(default="", max_length=200)
+    kind: str = Field(default="channel_visit", pattern="^(channel_visit|subscribe)$")
+
+
+@router.post("/api/channel-visit")
+async def channel_visit(p: VisitPayload, user_id: str = Depends(current_user)) -> dict[str, bool]:
+    import json
+    with connect() as conn:
+        last = conn.execute("SELECT MAX(created_at) FROM recommendation_events WHERE user_id=? AND video_id=? AND event_type=?",
+                            (user_id, "ch:" + p.channelId, p.kind)).fetchone()[0] or 0
+        if time.time() - last > 600:  # one visit per 10 minutes counts
+            conn.execute("INSERT INTO recommendation_events(user_id, video_id, event_type, item_json, created_at) VALUES (?,?,?,?,?)",
+                         (user_id, "ch:" + p.channelId, p.kind, json.dumps({"channelId": p.channelId, "channelTitle": p.channelTitle}, ensure_ascii=False), time.time()))
+    return {"ok": True}
+
+
+@router.get("/api/interests")
+async def interests(user_id: str = Depends(current_user)) -> dict[str, Any]:
+    from .db import get_recommendation_signals
+    from .recommendations import build_profile, STOP_WORDS as STOPWORDS_SAFE
+    signals = get_recommendation_signals(user_id)
+    signals["muted"] = muted_terms(user_id)
+    prof = build_profile(signals)
+    titles: dict[str, str] = {}
+    for row in signals.get("events", []):
+        try:
+            import json
+            it = json.loads(row.get("item_json") or "{}")
+            if it.get("channelId"):
+                titles.setdefault(it["channelId"], it.get("channelTitle") or "")
+        except Exception:
+            pass
+    for r in signals.get("subscriptions", []):
+        titles.setdefault(str(r.get("channel_id")), r.get("title") or "")
+    terms = [(w, round(v, 1)) for w, v in prof["positive"].most_common(60) if len(w) > 2 and w not in STOPWORDS_SAFE][:24]
+    chans = sorted(prof["channelAffinity"].items(), key=lambda kv: -kv[1])[:12]
+    cats = {"1": "Фильмы и анимация", "2": "Авто", "10": "Музыка", "15": "Животные", "17": "Спорт", "19": "Путешествия",
+            "20": "Игры", "22": "Блоги", "23": "Юмор", "24": "Развлечения", "25": "Новости", "26": "Хобби и стиль",
+            "27": "Образование", "28": "Наука и техника"}
+    total_cat = sum(prof["positiveCategories"].values()) or 1
+    lang_names = {"cyr": "Русский и кириллица", "lat": "Латиница (англ., узб. и др.)", "cjk": "Китайский, японский, корейский",
+                  "deva": "Хинди", "arab": "Арабский", "thai": "Тайский", "other": "Другие"}
+    return {
+        "terms": [{"term": w, "weight": v} for w, v in terms],
+        "channels": [{"channelId": c, "title": titles.get(c, ""), "score": round(a, 2)} for c, a in chans if a > 0],
+        "categories": [{"id": k, "title": cats.get(k, k), "share": round(v / total_cat, 3)} for k, v in prof["positiveCategories"].most_common(8)],
+        "languages": [{"code": k, "title": lang_names.get(k, k), "share": round(v, 3)} for k, v in sorted(prof["langShare"].items(), key=lambda kv: -kv[1])],
+        "lengths": prof.get("lengthShare") or {},
+        "muted": muted_terms(user_id),
+        "signals": {"events": len(signals.get("events", [])), "likes": len(prof["likedIds"]), "subscriptions": len(signals.get("subscriptions", [])), "searches": len(signals.get("searches", []))},
+    }
+
+
+class TermPayload(BaseModel):
+    term: str = Field(min_length=2, max_length=60)
+
+
+@router.post("/api/interests/mute")
+async def mute_term(p: TermPayload, user_id: str = Depends(current_user)) -> dict[str, bool]:
+    with connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO muted_terms VALUES (?,?,?)", (user_id, p.term.strip().casefold(), time.time()))
+    return {"ok": True}
+
+
+@router.delete("/api/interests/mute/{term}")
+async def unmute_term(term: str, user_id: str = Depends(current_user)) -> dict[str, bool]:
+    with connect() as conn:
+        conn.execute("DELETE FROM muted_terms WHERE user_id=? AND term=?", (user_id, term.casefold()))
+    return {"ok": True}

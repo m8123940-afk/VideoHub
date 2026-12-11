@@ -167,6 +167,13 @@ async def status(user_id: str = Depends(current_user)) -> dict[str, Any]:
     }
 
 
+def _lang_params(lang: str, region: str) -> dict[str, str]:
+    out = {"regionCode": region}
+    if lang in {"ru", "uz", "en"}:
+        out["relevanceLanguage"] = lang
+    return out
+
+
 def _published_after(window: str) -> str:
     """RFC 3339 timestamp for YouTube's publishedAfter filter."""
     from datetime import datetime, timedelta, timezone
@@ -186,6 +193,9 @@ async def search_videos(
     live: str = Query(default="any", pattern="^(any|live)$"),
     channel_id: str | None = Query(default=None, alias="channelId", pattern="^UC[A-Za-z0-9_-]{22}$"),
     user_id: str = Depends(current_user),
+    lang: str = Query(default="ru", pattern="^(ru|uz|en|any)$"),
+    region: str = Query(default="RU", pattern="^[A-Z]{2}$"),
+    safe: str = Query(default="moderate", pattern="^(moderate|strict)$"),
 ) -> dict[str, Any]:
     if not settings.youtube_api_key:
         raise HTTPException(status_code=503, detail="Добавь YOUTUBE_API_KEY в файл .env, чтобы включить поиск.")
@@ -198,7 +208,7 @@ async def search_videos(
 
     # Cache only raw shared YouTube candidates. Never cache a user's ranked order
     # under a project-wide key: ranking is always performed separately per account.
-    filters = f"{order}|{published}|{duration}|{live}|{channel_id or ''}"
+    filters = f"{order}|{published}|{duration}|{live}|{channel_id or ''}|{lang}|{region}|{safe}"
     cache_key = f"search-candidates::{kind}::{clean_query.casefold()}::{filters}::{page_token or 'first'}"
     candidate_payload = get_cache(cache_key)
     cache_hit = candidate_payload is not None
@@ -222,7 +232,7 @@ async def search_videos(
         params: dict[str, Any] = {
             "part": "snippet", "q": clean_query, "type": "video", "maxResults": 25,
             # "strict" hid many normal results (music, news, games); "moderate" is YouTube's default.
-            "safeSearch": "moderate", "key": settings.youtube_api_key, "relevanceLanguage": "ru",
+            "safeSearch": safe, "key": settings.youtube_api_key, **_lang_params(lang, region),
         }
         params["order"] = order
         if published != "any":
@@ -620,16 +630,17 @@ async def trending(
     category: str | None = Query(default=None, max_length=3),
     page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
     user_id: str = Depends(current_user),
+    region: str = Query(default="RU", pattern="^[A-Z]{2}$"),
 ) -> dict[str, Any]:
     if category and not CATEGORY_RE.fullmatch(category):
         raise HTTPException(status_code=400, detail="Некорректная категория.")
-    cache_key = f"trending::{category or 'all'}::{page_token or 'first'}"
+    cache_key = f"trending::{region}::{category or 'all'}::{page_token or 'first'}"
     cached = get_cache(cache_key)
     if cached is not None:
         return {**cached, "items": drop_blocked(user_id, cached.get("items", []))}
-    # No regionCode: do not pin the homepage popular feed to one country.
+    # Popular chart of the chosen country (default Russia: Russian-language content).
     params: dict[str, Any] = {"part": "snippet,statistics,contentDetails", "chart": "mostPopular",
-                              "hl": "ru", "maxResults": 24}
+                              "hl": "ru", "maxResults": 24, "regionCode": region}
     if category:
         params["videoCategoryId"] = category
     if page_token:
@@ -653,6 +664,9 @@ async def recommendations(
     page_token: str | None = Query(default=None, alias="pageToken", max_length=300),
     kind: str = Query(default="videos", pattern="^(videos|shorts)$"),
     user_id: str = Depends(current_user),
+    lang: str = Query(default="ru", pattern="^(ru|uz|en|any)$"),
+    region: str = Query(default="RU", pattern="^[A-Z]{2}$"),
+    safe: str = Query(default="moderate", pattern="^(moderate|strict)$"),
 ) -> dict[str, Any]:
     """Build a per-user feed from shared YouTube candidates and local behavior signals."""
     chosen_topic = " ".join((topic or "").split()).strip()
@@ -660,6 +674,8 @@ async def recommendations(
         record_search_interest(user_id, chosen_topic)
 
     signals = get_recommendation_signals(user_id)
+    signals["prefLang"] = lang
+    signals["muted"] = v10.muted_terms(user_id)
     profile = build_profile(signals)
     if not chosen_topic:
         chosen_topic = choose_topic(signals, profile, bucket=f"{user_id}:{int(time.time() // 3600)}")
@@ -686,7 +702,7 @@ async def recommendations(
     # Search candidates are cached without any user-specific ranking. This shares
     # expensive discovery results safely while each account receives its own ranking.
     if len(chosen_topic) >= 2 and settings.youtube_api_key:
-        candidate_key = f"recommendation-candidates::{kind}::{chosen_topic.casefold()}::{effective_page_token or 'first'}"
+        candidate_key = f"recommendation-candidates::{kind}::{lang}:{region}:{safe}::{chosen_topic.casefold()}::{effective_page_token or 'first'}"
         candidate_payload = get_cache(candidate_key)
         if candidate_payload is not None:
             search_cached = True
@@ -698,7 +714,7 @@ async def recommendations(
                 )
                 params: dict[str, Any] = {
                     "part": "snippet", "q": chosen_topic, "type": "video", "maxResults": 24,
-                    "safeSearch": "strict", "order": "relevance",
+                    "safeSearch": safe, "order": "relevance", **_lang_params(lang, region),
                 }
                 if kind == "shorts":
                     params["videoDuration"] = "short"
@@ -774,7 +790,7 @@ async def recommendations(
                         break
                     page_params = {
                         "part": "snippet", "q": chosen_topic, "type": "video", "maxResults": 24,
-                        "safeSearch": "strict", "order": "relevance", "pageToken": following_token,
+                        "safeSearch": safe, "order": "relevance", **_lang_params(lang, region), "pageToken": following_token,
                     }
                     if kind == "shorts":
                         page_params["videoDuration"] = "short"
@@ -819,7 +835,7 @@ async def recommendations(
     # keep a private pagination cursor so every home refresh advances to new pages.
     try:
         trending_start_token = effective_page_token if not chosen_topic else None
-        trending_payload = await trending(category=None, page_token=trending_start_token, user_id=user_id)
+        trending_payload = await trending(category=None, page_token=trending_start_token, user_id=user_id, region=region)
         candidates.extend(trending_payload.get("items", []))
         if not chosen_topic:
             cursor_advance_allowed = True
@@ -831,7 +847,7 @@ async def recommendations(
             while (not page_token and page_count < 3 and page_payload.get("nextPageToken") and fresh_count < 18):
                 try:
                     more_trending = await trending(
-                        category=None, page_token=page_payload["nextPageToken"], user_id=user_id
+                        category=None, page_token=page_payload["nextPageToken"], user_id=user_id, region=region
                     )
                 except HTTPException as exc:
                     quota_notice = quota_notice or str(exc.detail)
@@ -853,7 +869,7 @@ async def recommendations(
             scope = f"popular-{category_id}"
             try:
                 popular = await trending(category=category_id, page_token=get_recommendation_cursor(user_id, scope),
-                                         user_id=user_id)
+                                         user_id=user_id, region=region)
             except HTTPException as exc:
                 quota_notice = quota_notice or str(exc.detail)
                 continue
@@ -942,7 +958,12 @@ async def recommendations(
     candidates = [c for c in candidates if c.get("liveBroadcastContent", "none") in ("none", "", None)]
 
     if kind == "shorts":
-        candidates = [c for c in candidates if 0 < _duration_seconds(str(c.get("duration") or "")) <= 180]
+        # Real Shorts: up to 60 s, or 61-180 s only when tagged #shorts (filters out trailers).
+        def _is_short(c: dict[str, Any]) -> bool:
+            d = _duration_seconds(str(c.get("duration") or ""))
+            tagged = "#short" in f"{c.get('title', '')} {c.get('description', '')}".casefold()
+            return 0 < d <= 60 or (d <= 180 and tagged)
+        candidates = [c for c in candidates if _is_short(c)]
 
     ignored_channels = profile.get("ignoredChannels", set())
     # Videos shown in the last two days are suppressed while the pool is healthy, so a

@@ -408,7 +408,7 @@ def get_recommendation_signals(user_id: str) -> dict[str, Any]:
         ).fetchall()
         events = conn.execute(
             "SELECT video_id,event_type,item_json,watch_seconds,duration_seconds,created_at "
-            "FROM recommendation_events WHERE user_id=? AND created_at>? ORDER BY created_at DESC LIMIT 2000",
+            "FROM recommendation_events WHERE user_id=? AND created_at>? ORDER BY created_at DESC LIMIT 5000",
             (user_id, since),
         ).fetchall()
         # Recent history from the legacy library is also useful as a weak signal.

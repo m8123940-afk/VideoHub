@@ -38,6 +38,28 @@ import random
 import re
 import time
 from collections import Counter, defaultdict
+
+_SCRIPTS = (
+    ("cyr", re.compile(r"[\u0400-\u04FF]")),
+    ("cjk", re.compile(r"[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")),
+    ("deva", re.compile(r"[\u0900-\u0DFF]")),
+    ("arab", re.compile(r"[\u0600-\u06FF\u0750-\u077F]")),
+    ("thai", re.compile(r"[\u0E00-\u0E7F]")),
+    ("lat", re.compile(r"[A-Za-z]")),
+)
+
+
+def script_of(text: Any) -> str:
+    """Dominant writing system of a title: cyr / lat / cjk / deva / arab / thai / other."""
+    t = str(text or "")
+    best, n_best = "other", 0
+    for name, rx in _SCRIPTS:
+        n = len(rx.findall(t))
+        if name == "lat":
+            n = n // 3  # latin letters appear in almost every title (brands, #shorts)
+        if n > n_best:
+            best, n_best = name, n
+    return best
 from datetime import datetime
 from typing import Any
 
@@ -150,6 +172,15 @@ def build_profile(signals: dict[str, Any], now: float | None = None) -> dict[str
             continue
         et = str(row.get("event_type") or "")
         t = float(row.get("created_at") or 0)
+        if et in {"channel_visit", "subscribe"}:
+            it = _item(row)
+            cid = str(it.get("channelId") or "")
+            if cid:
+                w = (1.2 if et == "channel_visit" else 4.0) * _decay(t, 30, now)
+                channel_pos[cid] += w
+                channel_n[cid] += 0.5
+                _add_terms(long_terms, {"title": it.get("channelTitle", "")}, 0.5 * w)
+            continue
         if et == "impression":
             impressions[vid] += 1
             if vid not in impression_channel:
@@ -288,10 +319,26 @@ def build_profile(signals: dict[str, Any], now: float | None = None) -> dict[str
     for cid in set(channel_pos) | set(channel_neg):
         affinity[cid] = (channel_pos[cid] - channel_neg[cid]) / (channel_n[cid] + 2.0) * 2.0
 
+    for term in signals.get("muted", []):
+        for word in tokens(term):
+            negative[word] += 40.0
+            long_terms.pop(word, None)
+            session_terms.pop(word, None)
+
+    # Language profile: which writing systems the person actually watches.
+    lang = Counter()
+    for vid, pv in per_video.items():
+        if pv["watched"] > 20 or pv["completed"] or vid in liked_ids:
+            lang[script_of(docs.get(vid, {}).get("title"))] += 1
+    lang_total = sum(lang.values())
+    lang_share = {k: v / lang_total for k, v in lang.items()} if lang_total >= 3 else {}
+
     total_len = sum(length_pref.values())
     length_share = {k: v / total_len for k, v in length_pref.items()} if total_len >= 2 else {}
 
     return {
+        "langShare": lang_share,
+        "prefLang": str(signals.get("prefLang") or "ru"),
         "positive": long_terms,
         "session": session_terms,
         "negative": negative,
@@ -358,6 +405,25 @@ def _wilson(pos: float, n: float, z: float = 1.64) -> float:
     return max(0.0, (centre - margin) / denom)
 
 
+def _lang_score(item: dict[str, Any], profile: dict[str, Any]) -> float:
+    sc = script_of(f"{item.get('title', '')} {item.get('channelTitle', '')}")
+    pref = profile.get("prefLang", "ru")
+    share = profile.get("langShare") or {}
+    if pref == "any":
+        return 0.0
+    want = {"ru": "cyr", "uz": "lat", "en": "lat"}.get(pref, "cyr")
+    s = 0.0
+    if sc == want:
+        s += 3.0
+    elif sc == "cyr" and pref == "uz":
+        s += 2.0  # many Uzbek channels write in Cyrillic or Russian
+    elif sc in {"cjk", "deva", "arab", "thai"}:
+        s -= 14.0 * (1.0 - min(1.0, share.get(sc, 0.0) * 4))
+    elif sc == "lat" and pref == "ru":
+        s -= 1.5 * (1.0 - min(1.0, share.get("lat", 0.0) * 2.5))
+    return s
+
+
 def _score(item: dict[str, Any], profile: dict[str, Any], idf: dict[str, float], seen_ids: set[str],
            base_index: int, kind: str, now: float, hour_slot: int) -> tuple[float, float]:
     """Return (score, uncertainty)."""
@@ -377,6 +443,8 @@ def _score(item: dict[str, Any], profile: dict[str, Any], idf: dict[str, float],
         rel -= min(neg[w], 10.0) * place * g * 1.4
     rel /= math.sqrt(max(4, len(title_t) + 0.3 * len(desc_t)))
     score = rel * 2.2
+
+    score += _lang_score(item, profile)
 
     cid = str(item.get("channelId") or "")
     aff = profile["channelAffinity"].get(cid, 0.0)
@@ -451,12 +519,17 @@ def rank_candidates(
     profile = profile or build_profile(signals, now)
     seen_ids = seen_ids or set()
     exclude_ids = exclude_ids or set()
+    muted = [str(m).casefold() for m in signals.get("muted", []) if len(str(m)) >= 2]
     unique: dict[str, tuple[int, dict[str, Any]]] = {}
     for index, item in enumerate(candidates):
         vid = str(item.get("videoId") or "")
         cid = str(item.get("channelId") or "")
         if not vid or vid in exclude_ids or cid in profile["ignoredChannels"] or vid in profile["dislikedIds"]:
             continue
+        if muted and any(m in str(item.get("title") or "").casefold() for m in muted):
+            continue
+        if _lang_score(item, profile) <= -10.0:
+            continue  # foreign script the person never watches (Chinese, Hindi, Arabic...)
         cur = unique.get(vid)
         if cur is None or (not cur[1].get("viewCount") and item.get("viewCount")):
             unique[vid] = (index, item)

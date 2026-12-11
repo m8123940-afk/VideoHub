@@ -13,9 +13,15 @@
     if (!tg) return;
     const sa = tg.safeAreaInset || {}, csa = tg.contentSafeAreaInset || {};
     const root = document.documentElement.style;
-    const full = !!tg.isFullscreen;
-    root.setProperty('--tg-top', full ? `${(sa.top || 0) + (csa.top || 0)}px` : '0px');
+    const mobile = /android|iphone|ipad|ios/i.test(tg.platform || '');
+    const full = !!tg.isFullscreen || (mobile && (csa.top || 0) > 0);
+    let top = (sa.top || 0) + (csa.top || 0);
+    // Some clients report zeros right after entering full screen: keep the header out
+    // from under Telegram's "Close" / "..." buttons anyway.
+    if (full && top < 40) top = /iphone|ipad|ios/i.test(tg.platform || '') ? 100 : 80;
+    root.setProperty('--tg-top', full ? `${top}px` : '0px');
     root.setProperty('--tg-bottom', full ? `${(sa.bottom || 0) + (csa.bottom || 0)}px` : '0px');
+    document.body?.classList.toggle('tg-full', full);
     const label = document.getElementById('menuFullscreenLabel');
     if (label) label.textContent = full ? 'Выйти из полноэкранного режима' : 'Полный экран';
   }
@@ -32,6 +38,7 @@
     try { if (tg.isVersionAtLeast?.('7.7')) tg.disableVerticalSwipes(); } catch (_) {}
     ['fullscreenChanged', 'safeAreaChanged', 'contentSafeAreaChanged', 'viewportChanged'].forEach((ev) => { try { tg.onEvent(ev, applySafeAreas); } catch (_) {} });
     try { tg.onEvent('fullscreenFailed', () => {}); } catch (_) {}
+    [0, 300, 1000, 2500].forEach((ms) => setTimeout(applySafeAreas, ms));
     // Open in full screen on phones by default (user can leave it from the account menu).
     if (/android|iphone|ipad|ios/i.test(tg.platform || '') && localStorage.getItem('videohub-fullscreen') !== 'off') enterFullscreen();
     applySafeAreas();
@@ -75,6 +82,14 @@
   }
 
   async function api(path, options = {}) {
+    if (/^\/api\/(recommendations|trending|search)\b/.test(path)) {
+      const lang = localStorage.getItem('vh-lang') || 'ru', region = localStorage.getItem('vh-region') || 'RU';
+      const safe = localStorage.getItem('vh-kids') === '1' ? 'strict' : 'moderate';
+      path += `${path.includes('?') ? '&' : '?'}lang=${lang}&region=${region}${path.startsWith('/api/trending') ? '' : `&safe=${safe}`}`;
+    }
+    // "Pause history": nothing about watching is recorded on the server.
+    if (localStorage.getItem('vh-pause-history') === '1' && (options.method || 'GET') === 'POST'
+        && /^\/api\/(history|events|channel-visit)\b/.test(path)) return { ok: true, paused: true };
     const response = await fetch(path, {
       credentials: 'same-origin', ...options,
       headers: {
@@ -616,6 +631,9 @@
   function renderHomeShorts(list, append) {
     const shelf = $('homeShorts');
     if (!append) shelf.innerHTML = '<div class="shelf-head"><h2>Shorts</h2></div><div class="shelf-row"></div>';
+    // Only real Shorts: up to 60 s, or explicitly tagged #shorts (trailers of 2-3 min are not Shorts).
+    list = (list || []).filter((v) => { const d = durationSec(v.duration); return (d > 0 && d <= 60) || (d <= 180 && /#shorts?\b/i.test(`${v.title} ${v.description || ''}`)); });
+    if (localStorage.getItem('vh-hide-home-shorts') === '1') list = [];
     if (!list.length) { if (!append) shelf.classList.add('hidden'); return; }
     register(list);
     shelf.classList.remove('hidden');

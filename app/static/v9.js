@@ -108,11 +108,11 @@
     const actions = $('watchActions'); if (!actions || document.querySelector('.v9-tools')) return;
     const box = document.createElement('div'); box.className = 'v9-tools';
     box.innerHTML = `
-      <button class="btn btn-tonal pill" data-t="speed">⏩ <span>${LS.get('vh-speed', 1)}x</span></button>
-      <button class="btn btn-tonal pill" data-t="sleep">🌙 <span>Таймер</span></button>
-      <button class="btn btn-tonal pill" data-t="loop">🔁 <span>Повтор</span></button>
-      <button class="btn btn-tonal pill" data-t="share-time">🔗 <span>Ссылка с моментом</span></button>
-      <button class="btn btn-tonal pill" data-t="queue">${VH.icon('playlist')} <span>Следующим</span></button>`;
+      <button class="btn btn-tonal pill" data-t="speed">${VH.icon('speed')}<span>${LS.get('vh-speed', 1)}x</span></button>
+      <button class="btn btn-tonal pill" data-t="sleep">${VH.icon('timer')}<span>Таймер</span></button>
+      <button class="btn btn-tonal pill" data-t="loop">${VH.icon('repeat')}<span>Повтор</span></button>
+      <button class="btn btn-tonal pill" data-t="share-time">${VH.icon('link')}<span>Ссылка с моментом</span></button>
+      <button class="btn btn-tonal pill" data-t="queue">${VH.icon('playlist')}<span>Следующим</span></button>`;
     actions.parentNode.insertBefore(box, actions.nextSibling);
     box.addEventListener('click', (e) => {
       const b = e.target.closest('[data-t]'); if (!b) return;
@@ -183,7 +183,7 @@
     head.querySelector('.v9-hist')?.remove();
     if (!location.hash.startsWith('#/feed/history')) return;
     const box = document.createElement('div'); box.className = 'v9-hist';
-    box.innerHTML = `<button class="btn btn-tonal pill" data-h="stats">📊 Моя статистика</button><button class="btn btn-outline pill" data-h="clear">🗑 Очистить историю</button>`;
+    box.innerHTML = `<button class="btn btn-tonal pill" data-h="stats">${VH.icon('chart')}Моя статистика</button><button class="btn btn-outline pill" data-h="clear">${VH.icon('trash')}Очистить историю</button>`;
     head.appendChild(box);
     box.onclick = async (e) => {
       const b = e.target.closest('[data-h]'); if (!b) return;
@@ -229,7 +229,7 @@
       activeSec = 0;
       try { player()?.pauseVideo(); VH.shortsPlayer()?.pauseVideo(); } catch (_) {}
       VH.haptic('heavy');
-      VH.openSheet('Пора сделать перерыв ☕', `<p>Ты смотришь уже ${LS.get('vh-break', 0)} минут. Разомнись, попей воды и дай глазам отдохнуть.</p><button class="btn btn-primary" onclick="window.VH.closeSheet()">Продолжить</button>`);
+      VH.openSheet('Пора сделать перерыв ', `<p>Ты смотришь уже ${LS.get('vh-break', 0)} минут. Разомнись, попей воды и дай глазам отдохнуть.</p><button class="btn btn-primary" onclick="window.VH.closeSheet()">Продолжить</button>`);
     }
   }, 10000);
 
@@ -239,7 +239,7 @@
     const row = (key, label, sub, on) => `<label class="set-row"><span><b>${label}</b><small>${sub}</small></span><input type="checkbox" data-set="${key}" ${on ? 'checked' : ''}><i></i></label>`;
     VH.openSheet('Настройки', `
       <div class="set-group"><h4>Внешний вид</h4>
-        <div class="seg" data-theme-seg><button data-th="dark" class="${theme === 'dark' ? 'on' : ''}">🌙 Тёмная</button><button data-th="light" class="${theme === 'light' ? 'on' : ''}">☀️ Светлая</button></div>
+        <div class="seg" data-theme-seg><button data-th="dark" class="${theme === 'dark' ? 'on' : ''}">Тёмная</button><button data-th="light" class="${theme === 'light' ? 'on' : ''}">Светлая</button></div>
         ${row('vh-anim', 'Анимации', 'Плавные переходы и появление карточек', LS.get('vh-anim', true) !== false)}
       </div>
       <div class="set-group"><h4>Воспроизведение</h4>
@@ -252,14 +252,14 @@
         <div class="set-line"><span><b>Напоминать о перерыве</b><small>Пауза и напоминание после…</small></span><div class="seg small">${[0, 30, 60, 90].map((x) => `<button data-br="${x}" class="${Number(LS.get('vh-break', 0)) === x ? 'on' : ''}">${x ? `${x} мин` : 'Выкл'}</button>`).join('')}</div></div>
       </div>
       <div class="set-group"><h4>Данные</h4>
-        <button class="menu-item" data-act9="stats">📊 Моя статистика</button>
-        <button class="menu-item" data-act9="queue">📋 Очередь просмотра</button>
-        <button class="menu-item" data-act9="keys">⌨️ Горячие клавиши</button>
-        <button class="menu-item" data-act9="clear-search">🔎 Очистить историю поиска</button>
-        <button class="menu-item" data-act9="clear-resume">⏱ Сбросить «Продолжить просмотр»</button>
-        <button class="menu-item danger" data-act9="clear-history">🗑 Очистить историю просмотров</button>
+        <button class="menu-item" data-act9="stats">${VH.icon('chart')}Моя статистика</button>
+        <button class="menu-item" data-act9="queue">${VH.icon('playlist')}Очередь просмотра</button>
+        <button class="menu-item" data-act9="keys">${VH.icon('keyboard')}Горячие клавиши</button>
+        <button class="menu-item" data-act9="clear-search">${VH.icon('search')}Очистить историю поиска</button>
+        <button class="menu-item" data-act9="clear-resume">${VH.icon('clock')}Сбросить «Продолжить просмотр»</button>
+        <button class="menu-item danger" data-act9="clear-history">${VH.icon('trash')}Очистить историю просмотров</button>
       </div>
-      <div id="v10Settings"></div><p class="muted center">VideoHub v10</p>`);
+      <div id="v11Settings"></div><div id="v10Settings"></div><p class="muted center">VideoHub v11</p>`);
     const body = $('sheetBody');
     body.onchange = (e) => {
       const c = e.target.closest('[data-set]'); if (!c) return;
@@ -298,13 +298,13 @@
     const anchor = $('menuTheme');
     const add = (id, emoji, label, fn) => {
       const b = document.createElement('button'); b.className = 'menu-item'; b.id = id;
-      b.innerHTML = `<span class="emo">${emoji}</span>${label}`;
+      b.innerHTML = `${VH.icon(emoji)}<span>${label}</span>`;
       b.addEventListener('click', () => { menu.classList.add('hidden'); fn(); });
       anchor.parentNode.insertBefore(b, anchor);
     };
-    add('menuSettings', '⚙️', 'Настройки', openSettings);
-    add('menuStats', '📊', 'Моя статистика', openStats);
-    add('menuQueue', '📋', 'Очередь просмотра', openQueue);
+    add('menuSettings', 'gear', 'Настройки', openSettings);
+    add('menuStats', 'chart', 'Моя статистика', openStats);
+    add('menuQueue', 'playlist', 'Очередь просмотра', openQueue);
   }
   VH.openSettings = openSettings; VH.LS = LS; VH.openStats = openStats;
 
